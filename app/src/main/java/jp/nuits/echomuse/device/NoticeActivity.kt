@@ -20,6 +20,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -53,16 +54,22 @@ class NoticeActivity : Activity() {
         @Volatile
         private var visibleNoticeId = ""
 
+        private val dismissedNotices = ConcurrentHashMap.newKeySet<String>()
+
         /** True while the notice with [noticeId] is resumed, focused and not finishing. */
         fun isNoticeVisible(noticeId: String): Boolean =
             noticeId.isNotEmpty() && visibleNoticeId == noticeId
 
-        /** Closes the notice with [noticeId] if it is still the active notice. */
+        /** Closes the notice with [noticeId]; remembers it if the activity has not been created yet. */
         fun dismissNotice(noticeId: String) {
             if (noticeId.isEmpty()) return
-            mainHandler.post {
+            dismissedNotices.add(noticeId)
+            Handler(Looper.getMainLooper()).post {
                 val activity = activeActivity
-                if (activity != null && activity.noticeId == noticeId) activity.finish()
+                if (activity != null && activity.noticeId == noticeId) {
+                    dismissedNotices.remove(noticeId)
+                    activity.finish()
+                }
             }
         }
 
@@ -88,6 +95,7 @@ class NoticeActivity : Activity() {
             noticeId: String = "",
             onShown: ((Boolean) -> Unit)? = null,
         ): Boolean {
+            if (noticeId.isNotEmpty()) dismissedNotices.remove(noticeId)
             val requestId = if (onShown != null) {
                 val id = "notice-${nextRequestId.incrementAndGet()}"
                 shownCallbacks.register(id, SHOW_CONFIRM_TIMEOUT_MS, onShown)
@@ -229,6 +237,10 @@ class NoticeActivity : Activity() {
     private fun apply(intent: Intent) {
         dismissedReported = false
         noticeId = intent.getStringExtra(EXTRA_NOTICE_ID) ?: ""
+        if (noticeId.isNotEmpty() && dismissedNotices.remove(noticeId)) {
+            Handler(Looper.getMainLooper()).post { finish() }
+            return
+        }
         shownTracker.setPendingId(intent.getStringExtra(EXTRA_CONFIRM_ID) ?: "")
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val body = intent.getStringExtra(EXTRA_BODY) ?: ""

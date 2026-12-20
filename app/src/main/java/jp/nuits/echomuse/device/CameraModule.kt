@@ -103,7 +103,7 @@ object CameraModule : DeviceCommandModule {
             playSound(MediaActionSound.SHUTTER_CLICK)
             val jpeg = captureStill(ctx, guard)
             guard.ensureActive()
-            val payload = snapshotPayload(ctx, jpeg, includeImage, save)
+            val payload = snapshotPayload(ctx, guard, jpeg, includeImage, save)
             when (payload.optString("dark_reason", "")) {
                 "shutter_or_obstructed" -> showCompletionNotice(
                     ctx,
@@ -228,33 +228,49 @@ object CameraModule : DeviceCommandModule {
         val size = nearestSize(streamMap(cm, cameraId)?.getOutputSizes(MediaRecorder::class.java))
         @Suppress("DEPRECATION")
         val rec = MediaRecorder()
+        val recorderFailed = AtomicBoolean(false)
         try {
+            rec.setOnErrorListener { _, what, extra ->
+                Log.w(TAG, "MediaRecorder error: what=$what extra=$extra")
+                recorderFailed.set(true)
+            }
             rec.prepareClip(temp, size, durationSec, includeAudio)
             CameraSession(cm, cameraId, guard).use { camera ->
-                camera.open(rec.surface, CameraDevice.TEMPLATE_RECORD)
-                camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+                var started = false
+                var stopped = false
                 try {
-                    rec.start()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Clip start failed", e)
-                    throw CaptureException("capture_failed", "could not start recording")
+                    camera.open(rec.surface, CameraDevice.TEMPLATE_RECORD)
+                    camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+                    try {
+                        rec.start()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Clip start failed", e)
+                        throw CaptureException("capture_failed", "could not start recording")
+                    }
+                    started = true
+                    playSound(MediaActionSound.START_VIDEO_RECORDING)
+                    val startMs = SystemClock.elapsedRealtime()
+                    val limitMs = durationSec * 1000L
+                    while (SystemClock.elapsedRealtime() - startMs < limitMs) {
+                        guard.ensureActive()
+                        if (camera.failed || recorderFailed.get()) break
+                        Thread.sleep(50)
+                    }
+                    val elapsedMs = minOf(SystemClock.elapsedRealtime() - startMs, limitMs)
+                    stopped = runCatching { rec.stop() }.onFailure { Log.w(TAG, "Clip stop failed", it) }.isSuccess
+                    if (!stopped) throw CaptureException("capture_failed", "could not finish recording")
+                    camera.check("camera failed during recording")
+                    if (recorderFailed.get()) throw CaptureException("capture_failed", "recorder failed during recording")
+                    return JSONObject()
+                        .put("width", size.width)
+                        .put("height", size.height)
+                        .put("duration_ms", elapsedMs)
+                } finally {
+                    if (started) {
+                        if (!stopped) runCatching { rec.stop() }
+                        playSound(MediaActionSound.STOP_VIDEO_RECORDING)
+                    }
                 }
-                playSound(MediaActionSound.START_VIDEO_RECORDING)
-                val startMs = SystemClock.elapsedRealtime()
-                val limitMs = durationSec * 1000L
-                while (!camera.failed && SystemClock.elapsedRealtime() - startMs < limitMs) {
-                    guard.ensureActive()
-                    Thread.sleep(50)
-                }
-                val elapsedMs = minOf(SystemClock.elapsedRealtime() - startMs, limitMs)
-                val stopped = runCatching { rec.stop() }.onFailure { Log.w(TAG, "Clip stop failed", it) }.isSuccess
-                playSound(MediaActionSound.STOP_VIDEO_RECORDING)
-                if (!stopped) throw CaptureException("capture_failed", "could not finish recording")
-                camera.check("camera failed during recording")
-                return JSONObject()
-                    .put("width", size.width)
-                    .put("height", size.height)
-                    .put("duration_ms", elapsedMs)
             }
         } finally {
             // reset() also stops a recording that was aborted.
@@ -319,7 +335,13 @@ object CameraModule : DeviceCommandModule {
     private fun nearestSize(sizes: Array<Size>?): Size =
         sizes?.minByOrNull { abs(it.width * it.height - TARGET_W * TARGET_H) } ?: Size(TARGET_W, TARGET_H)
 
-    private fun snapshotPayload(ctx: Context, jpeg: ByteArray, includeImage: Boolean, save: Boolean): JSONObject {
+    private fun snapshotPayload(
+        ctx: Context,
+        guard: CaptureGuard,
+        jpeg: ByteArray,
+        includeImage: Boolean,
+        save: Boolean,
+    ): JSONObject {
         val full = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
             ?: throw CaptureException("decode_failed", "")
         val scale = minOf(1f, TARGET_W.toFloat() / full.width, TARGET_H.toFloat() / full.height)
@@ -331,6 +353,7 @@ object CameraModule : DeviceCommandModule {
         try {
             val mean = meanLuma(bmp)
             val ambientLux = if (mean < DARK_LUMA_THRESHOLD) readAmbientLux(ctx) else null
+            guard.ensureActive()
             val darkReason = darkReasonFor(mean, ambientLux)
             val out = JSONObject()
                 .put("width", bmp.width)
@@ -347,6 +370,7 @@ object CameraModule : DeviceCommandModule {
                     .put("jpeg_base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
             }
             if (save) {
+                guard.ensureActive()
                 val saved = saveMedia(
                     ctx,
                     "jpg",
