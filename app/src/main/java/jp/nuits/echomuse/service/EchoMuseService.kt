@@ -46,6 +46,8 @@ import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.audio.AndroidPcm24kTrack
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ble.AndroidBlePairingServer
+import jp.nuits.echomuse.device.CommandScope
+import jp.nuits.echomuse.device.DeviceCommands
 import jp.nuits.echomuse.protocol.AuthRejectionGate
 import jp.nuits.echomuse.protocol.AvatarAssets
 import jp.nuits.echomuse.protocol.AvatarSync
@@ -280,6 +282,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         refreshStateFromDisk()
         ensureBackgroundLoops()
+        DeviceCommands.onAppStart(ctx)
     }
 
     fun refreshPermissions() {
@@ -1987,11 +1990,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             version = MuseApi.APP_VERSION,
             modelId = "echo-show-5-cronos",
             modelName = "Amazon Echo Show 5 2nd Gen",
-            guide = DEVICE_GUIDE_MD,
-            commands = mapOf(
+            guide = listOf(DEVICE_GUIDE_MD, DeviceCommands.guideMarkdown())
+                .filter { it.isNotBlank() }
+                .joinToString("\n"),
+            commands = linkedMapOf(
                 "device.health" to healthCmd,
                 "display.card" to cardCmd,
-            ),
+            ) + DeviceCommands.specs(),
         )
     }
 
@@ -2038,9 +2043,22 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     JSONObject().put("ok", true).put("payload", JSONObject().put("pinned", text))
                 }
             }
-            else -> JSONObject().put("ok", false).put("error", "unknown command: $name")
+            else -> {
+                val ctx = appContext
+                    ?: return JSONObject().put("ok", false).put("error", "internal_error: no app context")
+                val st = store
+                val scope = CommandScope { ownerKey == null || st == null || st.pairingMatchesOwner(ownerKey) }
+                DeviceCommands.execute(ctx, name, params, scope)
+                    ?: JSONObject().put("ok", false).put("error", "unknown command: $name")
+            }
         }
     }
+
+    /** Public view of the hardware mic-mute state for device command modules. */
+    fun isHardwareMicMuted(): Boolean = _state.value.hardwareMicMuted
+
+    /** Whether a Muse voice or video call is in progress, for device command modules. */
+    fun isInCall(): Boolean = isCallActive
 
     private fun restartAudioLoop() {
         val prev = audioLoopJob
