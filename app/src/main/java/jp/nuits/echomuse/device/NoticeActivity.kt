@@ -42,28 +42,25 @@ class NoticeActivity : Activity() {
         const val SHOW_CONFIRM_TIMEOUT_MS = 2_000L
 
         private val nextRequestId = AtomicLong()
-        private val confirmHandler by lazy { Handler(Looper.getMainLooper()) }
+        private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
         private val shownCallbacks = NoticeShownCallbacks { delayMs, action ->
-            confirmHandler.postDelayed(action, delayMs)
+            mainHandler.postDelayed(action, delayMs)
         }
 
         @Volatile
         private var activeActivity: NoticeActivity? = null
 
         @Volatile
-        private var activeNoticeId = ""
-
-        @Volatile
-        private var activeVisible = false
+        private var visibleNoticeId = ""
 
         /** True while the notice with [noticeId] is resumed, focused and not finishing. */
         fun isNoticeVisible(noticeId: String): Boolean =
-            noticeId.isNotEmpty() && activeVisible && activeNoticeId == noticeId
+            noticeId.isNotEmpty() && visibleNoticeId == noticeId
 
         /** Closes the notice with [noticeId] if it is still the active notice. */
         fun dismissNotice(noticeId: String) {
             if (noticeId.isEmpty()) return
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 val activity = activeActivity
                 if (activity != null && activity.noticeId == noticeId) activity.finish()
             }
@@ -125,10 +122,6 @@ class NoticeActivity : Activity() {
     }
 
     private val shownTracker = NoticeShownTracker()
-    @Volatile
-    private var resumed = false
-    @Volatile
-    private var focused = false
 
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
@@ -167,7 +160,6 @@ class NoticeActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        resumed = true
         shownTracker.onResume()
         shownTracker.onWindowFocusChanged(hasWindowFocus())
         updateNoticeVisibility()
@@ -175,7 +167,6 @@ class NoticeActivity : Activity() {
     }
 
     override fun onPause() {
-        resumed = false
         shownTracker.onPause()
         updateNoticeVisibility()
         super.onPause()
@@ -183,20 +174,14 @@ class NoticeActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        focused = hasFocus
         shownTracker.onWindowFocusChanged(hasFocus)
         updateNoticeVisibility()
         if (hasFocus) confirmCurrentNotice()
     }
 
     private fun updateNoticeVisibility() {
-        val visible = resumed && focused && !isFinishing && noticeId.isNotEmpty()
-        if (visible) {
-            activeNoticeId = noticeId
-            activeVisible = true
-        } else if (activeNoticeId == noticeId) {
-            activeVisible = false
-        }
+        if (activeActivity !== this) return
+        visibleNoticeId = if (shownTracker.isShown && !isFinishing) noticeId else ""
     }
 
     private fun confirmCurrentNotice() {
@@ -344,8 +329,10 @@ class NoticeActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (activeNoticeId == noticeId) activeVisible = false
-        if (activeActivity === this) activeActivity = null
+        if (activeActivity === this) {
+            activeActivity = null
+            visibleNoticeId = ""
+        }
         reportDismissed(byUser = false)
         stopSound()
         super.onDestroy()

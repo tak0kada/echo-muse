@@ -1,7 +1,6 @@
 package jp.nuits.echomuse.device
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -9,18 +8,16 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
-import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.ImageReader
 import android.media.MediaActionSound
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Environment
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -32,6 +29,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,10 +58,9 @@ object CameraModule : DeviceCommandModule {
     private const val MAX_SAVED_VIDEOS = 5
     private const val CAPTURE_PREFIX = "echomuse-"
     private const val NOTICE_TIMEOUT_SEC = 120
+    private const val CAMERA_TIMEOUT_MS = 8_000L
     private val busy = AtomicBoolean(false)
     private val nextNoticeId = AtomicLong()
-
-    private class CaptureException(val code: String, message: String) : Exception(message)
 
     override val guide: String = """
 - Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a notice and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image sets likely_shutter_closed=true; it may be a dark room or the privacy shutter closed, so tell the user to check the shutter if they expected a brighter photo.
@@ -98,30 +95,24 @@ object CameraModule : DeviceCommandModule {
             ?: return DeviceResult.error("invalid_params", "include_image must be boolean")
         val save = cameraBooleanParam(params, "save", true)
             ?: return DeviceResult.error("invalid_params", "save must be boolean")
-        if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
-        val noticeId = newNoticeId()
-        try {
-            if (!showCaptureNotice(ctx, scope, noticeId, "撮影します", "Muse の依頼で写真を1枚撮影します")) {
-                throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so no photo was taken")
-            }
-            ensureCaptureActive(scope, noticeId)
+        return withCapture(ctx, scope, "撮影します", "Muse の依頼で写真を1枚撮影します", "no photo was taken") { guard ->
             playSound(MediaActionSound.SHUTTER_CLICK)
-            val jpeg = captureStill(ctx, scope, noticeId)
-            ensureCaptureActive(scope, noticeId)
-            val result = snapshotResult(ctx, jpeg, includeImage, save)
-            NoticeActivity.dismissNotice(noticeId)
-            val payload = result.optJSONObject("payload")
-            if (payload != null) {
-                val closed = payload.optBoolean("likely_shutter_closed", false)
-                val saved = payload.optBoolean("saved", false)
-                showPostCaptureNotice(ctx, scope, closed, saved)
+            val jpeg = captureStill(ctx, guard)
+            guard.ensureActive()
+            val payload = snapshotPayload(ctx, jpeg, includeImage, save)
+            if (payload.getBoolean("likely_shutter_closed")) {
+                showCompletionNotice(
+                    ctx,
+                    guard,
+                    "画像が暗いか、シャッターが閉じています",
+                    "暗い部屋か、物理シャッターが閉じている可能性があります。シャッターを確認してから、もう一度お試しください",
+                    timeoutSec = 4,
+                )
+            } else {
+                val body = if (save) "写真を保存しました" else "写真は保存していません"
+                showCompletionNotice(ctx, guard, "撮影しました", body, timeoutSec = 3)
             }
-            return result
-        } catch (e: CaptureException) {
-            return DeviceResult.error(e.code, e.message ?: "")
-        } finally {
-            NoticeActivity.dismissNotice(noticeId)
-            busy.set(false)
+            payload
         }
     }
 
@@ -142,204 +133,176 @@ object CameraModule : DeviceCommandModule {
         if (includeAudio && EchoMuseRuntime.isInCall()) {
             return DeviceResult.error("busy", "a Muse call is in progress")
         }
-        if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
-
-        val noticeId = newNoticeId()
-        val temp = File(ctx.cacheDir, "echomuse-clip-${System.currentTimeMillis()}.mp4")
-        val deviceRef = AtomicReference<CameraDevice?>(null)
-        val sessionRef = AtomicReference<CameraCaptureSession?>(null)
-        val aborted = AtomicBoolean(false)
-        var recorder: MediaRecorder? = null
-        var thread: HandlerThread? = null
-        var started = false
-        try {
-            val audioLabel = if (includeAudio) "（音声あり）" else ""
-            if (!showCaptureNotice(ctx, scope, noticeId, "動画を撮影します", "Muse の依頼で ${durationSec} 秒の動画を撮影します${audioLabel}")) {
-                throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so no video was recorded")
-            }
-            ensureCaptureActive(scope, noticeId)
-
-            val cm = ctx.getSystemService(CameraManager::class.java)
-            val cameraId = cm.cameraIdList.firstOrNull()
-                ?: throw CaptureException("camera_unavailable", "no camera found")
-            val map = cm.getCameraCharacteristics(cameraId)
-                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val size = selectRecorderSize(map)
-            val rec = newRecorder()
-            recorder = rec
-            rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            if (includeAudio) rec.setAudioSource(MediaRecorder.AudioSource.MIC)
-            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            rec.setOutputFile(temp.absolutePath)
-            rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            rec.setVideoSize(size.width, size.height)
-            rec.setVideoFrameRate(24)
-            rec.setVideoEncodingBitRate(2_000_000)
-            if (includeAudio) {
-                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                rec.setAudioChannels(1)
-                rec.setAudioSamplingRate(48_000)
-                rec.setAudioEncodingBitRate(128_000)
-            }
-            rec.setMaxDuration(durationSec * 1000 + 1_000)
-            rec.setMaxFileSize(MAX_CLIP_BYTES)
-            rec.prepare()
-
-            thread = HandlerThread("echomuse-camera").apply { start() }
-            val handler = Handler(thread.looper)
-            val surface = rec.surface
-            val ready = CountDownLatch(1)
-            val cameraFailed = AtomicBoolean(false)
-            cm.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) {
-                    if (aborted.get() || !scope.isValid() || !NoticeActivity.isNoticeVisible(noticeId)) {
-                        aborted.set(true)
-                        cameraFailed.set(true)
-                        runCatching { d.close() }
-                        ready.countDown()
-                        return
-                    }
-                    if (!deviceRef.compareAndSet(null, d)) {
-                        runCatching { d.close() }
-                        ready.countDown()
-                        return
-                    }
-                    try {
-                        @Suppress("DEPRECATION")
-                        d.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
-                            override fun onConfigured(s: CameraCaptureSession) {
-                                if (aborted.get() || !scope.isValid() || !NoticeActivity.isNoticeVisible(noticeId)) {
-                                    runCatching { s.close() }
-                                    cameraFailed.set(true)
-                                    ready.countDown()
-                                    return
-                                }
-                                sessionRef.set(s)
-                                try {
-                                    val request = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                        addTarget(surface)
-                                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                    }.build()
-                                    s.setRepeatingRequest(request, null, handler)
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Camera record request failed", e)
-                                    cameraFailed.set(true)
-                                } finally {
-                                    ready.countDown()
-                                }
-                            }
-
-                            override fun onConfigureFailed(s: CameraCaptureSession) {
-                                cameraFailed.set(true)
-                                ready.countDown()
-                            }
-                        }, handler)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Camera record session failed", e)
-                        cameraFailed.set(true)
-                        ready.countDown()
-                    }
-                }
-
-                override fun onDisconnected(d: CameraDevice) {
-                    cameraFailed.set(true)
-                    runCatching { d.close() }
-                    ready.countDown()
-                }
-
-                override fun onError(d: CameraDevice, error: Int) {
-                    Log.w(TAG, "Camera record error $error")
-                    cameraFailed.set(true)
-                    runCatching { d.close() }
-                    ready.countDown()
-                }
-            }, handler)
-
-            val startDeadline = SystemClock.elapsedRealtime() + 8_000L
-            var readyReached = false
-            while (!readyReached) {
-                ensureCaptureActive(scope, noticeId)
-                if (ready.await(100, TimeUnit.MILLISECONDS)) {
-                    readyReached = true
-                } else if (SystemClock.elapsedRealtime() >= startDeadline) {
-                    throw CaptureException("capture_failed", "camera did not start")
-                }
-            }
-            ensureCaptureActive(scope, noticeId)
-            if (cameraFailed.get()) throw CaptureException("capture_failed", "camera could not start")
+        val audioLabel = if (includeAudio) "（音声あり）" else ""
+        val body = "Muse の依頼で ${durationSec} 秒の動画を撮影します${audioLabel}"
+        return withCapture(ctx, scope, "動画を撮影します", body, "no video was recorded") { guard ->
+            val temp = File(ctx.cacheDir, "echomuse-clip-${System.currentTimeMillis()}.mp4")
             try {
-                rec.start()
-            } catch (e: Exception) {
-                Log.w(TAG, "Clip start failed", e)
-                throw CaptureException("capture_failed", "could not start recording")
-            }
-            started = true
-            playSound(MediaActionSound.START_VIDEO_RECORDING)
-            val startMs = SystemClock.elapsedRealtime()
-            val limitMs = durationSec * 1000L
-            while (SystemClock.elapsedRealtime() - startMs < limitMs) {
-                ensureCaptureActive(scope, noticeId)
-                if (cameraFailed.get()) break
-                Thread.sleep(50)
-            }
-            val elapsedMs = minOf(SystemClock.elapsedRealtime() - startMs, limitMs)
-            var stopFailed = false
-            try {
-                rec.stop()
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "Clip stop failed", e)
-                stopFailed = true
-            } finally {
-                started = false
-            }
-            playSound(MediaActionSound.STOP_VIDEO_RECORDING)
-            if (stopFailed) throw CaptureException("capture_failed", "could not finish recording")
-            if (cameraFailed.get()) throw CaptureException("capture_failed", "camera failed during recording")
-            ensureCaptureActive(scope, noticeId)
-            val saved = saveFile(
-                ctx,
-                temp,
-                "echomuse-${System.currentTimeMillis()}.mp4",
-                "video/mp4",
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                "${Environment.DIRECTORY_MOVIES}/EchoMuse",
-                MAX_SAVED_VIDEOS,
-            ) ?: throw CaptureException("storage_failed", "could not save the video to Movies/EchoMuse")
-            NoticeActivity.dismissNotice(noticeId)
-            Handler(Looper.getMainLooper()).post {
-                if (!scope.isValid()) return@post
-                NoticeActivity.show(ctx, "動画を保存しました", "${durationSec}秒の動画をMovies/EchoMuseに保存しました", timeoutSec = 3)
-            }
-            return DeviceResult.ok(
-                JSONObject()
-                    .put("width", size.width)
-                    .put("height", size.height)
-                    .put("duration_ms", elapsedMs)
+                val payload = recordClip(ctx, guard, temp, durationSec, includeAudio)
+                guard.ensureActive()
+                val saved = saveMedia(
+                    ctx,
+                    "mp4",
+                    "video/mp4",
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MOVIES}/EchoMuse",
+                    MAX_SAVED_VIDEOS,
+                ) { out -> temp.inputStream().use { it.copyTo(out) } }
+                    ?: throw CaptureException("storage_failed", "could not save the video to Movies/EchoMuse")
+                showCompletionNotice(
+                    ctx,
+                    guard,
+                    "動画を保存しました",
+                    "${durationSec}秒の動画をMovies/EchoMuseに保存しました",
+                    timeoutSec = 3,
+                )
+                payload
                     .put("include_audio", includeAudio)
                     .put("mime", "video/mp4")
                     .put("file_size", temp.length())
                     .put("saved_uri", saved.uri)
                     .put("saved_path", saved.path)
-            )
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+
+    /**
+     * Runs [block] as the only capture, behind a visible notice. [block] must release the camera
+     * and recorder before it returns, because the notice is closed right after it.
+     */
+    private fun withCapture(
+        ctx: Context,
+        scope: CommandScope,
+        title: String,
+        body: String,
+        notCaptured: String,
+        block: (CaptureGuard) -> JSONObject,
+    ): JSONObject {
+        if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
+        val guard = CaptureGuard(scope, "camera-${nextNoticeId.incrementAndGet()}")
+        try {
+            if (!showCaptureNotice(ctx, guard, title, body)) {
+                throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so $notCaptured")
+            }
+            guard.ensureActive()
+            return DeviceResult.ok(block(guard))
         } catch (e: CaptureException) {
             return DeviceResult.error(e.code, e.message ?: "")
         } finally {
-            aborted.set(true)
-            if (started) runCatching { recorder?.stop() }
-            runCatching { recorder?.reset() }
-            runCatching { recorder?.release() }
-            runCatching { sessionRef.getAndSet(null)?.close() }
-            runCatching { deviceRef.getAndSet(null)?.close() }
-            runCatching { thread?.quitSafely() }
-            temp.delete()
-            NoticeActivity.dismissNotice(noticeId)
+            NoticeActivity.dismissNotice(guard.noticeId)
             busy.set(false)
         }
     }
 
-    private fun snapshotResult(ctx: Context, jpeg: ByteArray, includeImage: Boolean, save: Boolean): JSONObject {
+    /** Records into [temp] and returns the clip size and length. Throws if any stage fails. */
+    private fun recordClip(
+        ctx: Context,
+        guard: CaptureGuard,
+        temp: File,
+        durationSec: Int,
+        includeAudio: Boolean,
+    ): JSONObject {
+        val cm = ctx.getSystemService(CameraManager::class.java)
+        val cameraId = firstCameraId(cm)
+        val size = nearestSize(streamMap(cm, cameraId)?.getOutputSizes(MediaRecorder::class.java))
+        @Suppress("DEPRECATION")
+        val rec = MediaRecorder()
+        try {
+            rec.prepareClip(temp, size, durationSec, includeAudio)
+            CameraSession(cm, cameraId, guard).use { camera ->
+                camera.open(rec.surface, CameraDevice.TEMPLATE_RECORD)
+                camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+                try {
+                    rec.start()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Clip start failed", e)
+                    throw CaptureException("capture_failed", "could not start recording")
+                }
+                playSound(MediaActionSound.START_VIDEO_RECORDING)
+                val startMs = SystemClock.elapsedRealtime()
+                val limitMs = durationSec * 1000L
+                while (!camera.failed && SystemClock.elapsedRealtime() - startMs < limitMs) {
+                    guard.ensureActive()
+                    Thread.sleep(50)
+                }
+                val elapsedMs = minOf(SystemClock.elapsedRealtime() - startMs, limitMs)
+                val stopped = runCatching { rec.stop() }.onFailure { Log.w(TAG, "Clip stop failed", it) }.isSuccess
+                playSound(MediaActionSound.STOP_VIDEO_RECORDING)
+                if (!stopped) throw CaptureException("capture_failed", "could not finish recording")
+                camera.check("camera failed during recording")
+                return JSONObject()
+                    .put("width", size.width)
+                    .put("height", size.height)
+                    .put("duration_ms", elapsedMs)
+            }
+        } finally {
+            // reset() also stops a recording that was aborted.
+            runCatching { rec.reset() }
+            runCatching { rec.release() }
+        }
+    }
+
+    private fun MediaRecorder.prepareClip(output: File, size: Size, durationSec: Int, includeAudio: Boolean) {
+        setVideoSource(MediaRecorder.VideoSource.SURFACE)
+        if (includeAudio) setAudioSource(MediaRecorder.AudioSource.MIC)
+        setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        setOutputFile(output.absolutePath)
+        setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+        setVideoSize(size.width, size.height)
+        setVideoFrameRate(24)
+        setVideoEncodingBitRate(2_000_000)
+        if (includeAudio) {
+            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            setAudioChannels(1)
+            setAudioSamplingRate(48_000)
+            setAudioEncodingBitRate(128_000)
+        }
+        setMaxDuration(durationSec * 1000 + 1_000)
+        setMaxFileSize(MAX_CLIP_BYTES)
+        prepare()
+    }
+
+    private fun captureStill(ctx: Context, guard: CaptureGuard): ByteArray {
+        val cm = ctx.getSystemService(CameraManager::class.java)
+        val cameraId = firstCameraId(cm)
+        val map = streamMap(cm, cameraId)
+            ?: throw CaptureException("camera_unavailable", "no camera configuration")
+        val size = nearestSize(map.getOutputSizes(ImageFormat.JPEG))
+        val result = AtomicReference<ByteArray?>(null)
+        val captured = CountDownLatch(1)
+        val frames = AtomicInteger(0)
+        ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2).use { reader ->
+            CameraSession(cm, cameraId, guard).use { camera ->
+                reader.setOnImageAvailableListener({ r ->
+                    r.acquireLatestImage()?.use { img ->
+                        if (frames.incrementAndGet() >= WARMUP_FRAMES && result.get() == null) {
+                            val buf = img.planes[0].buffer
+                            result.set(ByteArray(buf.remaining()).also { buf.get(it) })
+                            captured.countDown()
+                        }
+                    }
+                }, camera.handler)
+                camera.open(reader.surface, CameraDevice.TEMPLATE_PREVIEW)
+                camera.await(captured, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+            }
+        }
+        return result.get() ?: throw CaptureException("capture_failed", "no image captured")
+    }
+
+    private fun firstCameraId(cm: CameraManager): String =
+        cm.cameraIdList.firstOrNull() ?: throw CaptureException("camera_unavailable", "no camera found")
+
+    private fun streamMap(cm: CameraManager, cameraId: String): StreamConfigurationMap? =
+        cm.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+
+    private fun nearestSize(sizes: Array<Size>?): Size =
+        sizes?.minByOrNull { abs(it.width * it.height - TARGET_W * TARGET_H) } ?: Size(TARGET_W, TARGET_H)
+
+    private fun snapshotPayload(ctx: Context, jpeg: ByteArray, includeImage: Boolean, save: Boolean): JSONObject {
         val full = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-            ?: return DeviceResult.error("decode_failed")
+            ?: throw CaptureException("decode_failed", "")
         val scale = minOf(1f, TARGET_W.toFloat() / full.width, TARGET_H.toFloat() / full.height)
         val bmp = if (scale < 1f) {
             Bitmap.createScaledBitmap(full, (full.width * scale).toInt(), (full.height * scale).toInt(), true)
@@ -348,32 +311,31 @@ object CameraModule : DeviceCommandModule {
         }
         try {
             val mean = meanLuma(bmp)
-            val bos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 70, bos)
             val out = JSONObject()
                 .put("width", bmp.width)
                 .put("height", bmp.height)
                 .put("mean_brightness", mean)
                 .put("likely_shutter_closed", mean < 6)
+                .put("saved", save)
+            if (!includeImage && !save) return out
+            val bytes = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
             if (includeImage) {
                 out.put("mime", "image/jpeg")
-                    .put("jpeg_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP))
+                    .put("jpeg_base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
             }
             if (save) {
-                val saved = saveBytes(
+                val saved = saveMedia(
                     ctx,
-                    bos.toByteArray(),
-                    "echomuse-${System.currentTimeMillis()}.jpg",
+                    "jpg",
                     "image/jpeg",
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                     "${Environment.DIRECTORY_PICTURES}/EchoMuse",
                     MAX_SAVED_PHOTOS,
-                ) ?: return DeviceResult.error("storage_failed", "could not save the photo to Pictures/EchoMuse")
-                out.put("saved", true).put("saved_uri", saved.uri).put("saved_path", saved.path)
-            } else {
-                out.put("saved", false)
+                ) { it.write(bytes) }
+                    ?: throw CaptureException("storage_failed", "could not save the photo to Pictures/EchoMuse")
+                out.put("saved_uri", saved.uri).put("saved_path", saved.path)
             }
-            return DeviceResult.ok(out)
+            return out
         } finally {
             if (bmp !== full) bmp.recycle()
             full.recycle()
@@ -399,60 +361,39 @@ object CameraModule : DeviceCommandModule {
         return if (n == 0) 0 else (sum / n).toInt()
     }
 
-    private fun newNoticeId(): String = "camera-${nextNoticeId.incrementAndGet()}"
-
-    private fun showCaptureNotice(
-        ctx: Context,
-        scope: CommandScope,
-        noticeId: String,
-        title: String,
-        body: String,
-    ): Boolean {
-        scope.ensureValid()
+    private fun showCaptureNotice(ctx: Context, guard: CaptureGuard, title: String, body: String): Boolean {
+        guard.scope.ensureValid()
         val done = CountDownLatch(1)
         val shown = AtomicBoolean(false)
-        Handler(Looper.getMainLooper()).post {
-            if (!scope.isValid()) {
-                done.countDown()
-                return@post
-            }
-            NoticeActivity.show(
-                ctx,
-                title,
-                body,
-                timeoutSec = NOTICE_TIMEOUT_SEC,
-                noticeId = noticeId,
-                onShown = { ok ->
-                    shown.set(ok)
-                    done.countDown()
-                },
-            )
+        postNotice(ctx, guard.scope, title, body, NOTICE_TIMEOUT_SEC, guard.noticeId) { ok ->
+            shown.set(ok)
+            done.countDown()
         }
         val completed = done.await(3, TimeUnit.SECONDS)
-        scope.ensureValid()
-        return completed && shown.get() && NoticeActivity.isNoticeVisible(noticeId)
+        guard.scope.ensureValid()
+        return completed && shown.get() && NoticeActivity.isNoticeVisible(guard.noticeId)
     }
 
-    private fun ensureCaptureActive(scope: CommandScope, noticeId: String) {
-        scope.ensureValid()
-        if (!NoticeActivity.isNoticeVisible(noticeId)) {
-            throw CaptureException("notice_closed", "the capture notice was closed, so the capture was cancelled")
-        }
+    /** Replaces the capture notice, so call it only after the camera and recorder are released. */
+    private fun showCompletionNotice(ctx: Context, guard: CaptureGuard, title: String, body: String, timeoutSec: Int) {
+        NoticeActivity.dismissNotice(guard.noticeId)
+        postNotice(ctx, guard.scope, title, body, timeoutSec)
     }
 
-    private fun showPostCaptureNotice(ctx: Context, scope: CommandScope, dark: Boolean, saved: Boolean) {
+    private fun postNotice(
+        ctx: Context,
+        scope: CommandScope,
+        title: String,
+        body: String,
+        timeoutSec: Int,
+        noticeId: String = "",
+        onShown: ((Boolean) -> Unit)? = null,
+    ) {
         Handler(Looper.getMainLooper()).post {
-            if (!scope.isValid()) return@post
-            if (dark) {
-                NoticeActivity.show(
-                    ctx,
-                    "画像が暗いか、シャッターが閉じています",
-                    "暗い部屋か、物理シャッターが閉じている可能性があります。シャッターを確認してから、もう一度お試しください",
-                    timeoutSec = 4,
-                )
+            if (scope.isValid()) {
+                NoticeActivity.show(ctx, title, body, timeoutSec = timeoutSec, noticeId = noticeId, onShown = onShown)
             } else {
-                val body = if (saved) "写真を保存しました" else "写真は保存していません"
-                NoticeActivity.show(ctx, "撮影しました", body, timeoutSec = 3)
+                onShown?.invoke(false)
             }
         }
     }
@@ -463,152 +404,24 @@ object CameraModule : DeviceCommandModule {
         Handler(Looper.getMainLooper()).postDelayed({ runCatching { player.release() } }, 3000L)
     }
 
-    @SuppressLint("MissingPermission")
-    private fun captureStill(ctx: Context, scope: CommandScope, noticeId: String): ByteArray {
-        val cm = ctx.getSystemService(CameraManager::class.java)
-        val id = cm.cameraIdList.firstOrNull()
-            ?: throw CaptureException("camera_unavailable", "no camera found")
-        val map = cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?: throw CaptureException("camera_unavailable", "no camera configuration")
-        val size = map.getOutputSizes(ImageFormat.JPEG)?.minByOrNull {
-            abs(it.width * it.height - TARGET_W * TARGET_H)
-        } ?: Size(TARGET_W, TARGET_H)
-
-        val thread = HandlerThread("echomuse-camera").apply { start() }
-        val handler = Handler(thread.looper)
-        val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2)
-        val result = AtomicReference<ByteArray?>(null)
-        val done = CountDownLatch(1)
-        val frames = AtomicInteger(0)
-        val deviceRef = AtomicReference<CameraDevice?>(null)
-        val sessionRef = AtomicReference<CameraCaptureSession?>(null)
-        val aborted = AtomicBoolean(false)
-        val failed = AtomicBoolean(false)
-
-        reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            try {
-                if (frames.incrementAndGet() >= WARMUP_FRAMES && result.get() == null) {
-                    val buf = img.planes[0].buffer
-                    result.set(ByteArray(buf.remaining()).also { buf.get(it) })
-                    done.countDown()
-                }
-            } finally {
-                img.close()
-            }
-        }, handler)
-
-        try {
-            cm.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    if (aborted.get() || !scope.isValid() || !NoticeActivity.isNoticeVisible(noticeId)) {
-                        aborted.set(true)
-                        failed.set(true)
-                        runCatching { device.close() }
-                        done.countDown()
-                        return
-                    }
-                    if (!deviceRef.compareAndSet(null, device)) {
-                        runCatching { device.close() }
-                        done.countDown()
-                        return
-                    }
-                    try {
-                        @Suppress("DEPRECATION")
-                        device.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
-                            override fun onConfigured(session: CameraCaptureSession) {
-                                if (aborted.get() || !scope.isValid() || !NoticeActivity.isNoticeVisible(noticeId)) {
-                                    runCatching { session.close() }
-                                    failed.set(true)
-                                    done.countDown()
-                                    return
-                                }
-                                sessionRef.set(session)
-                                try {
-                                    val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                        addTarget(reader.surface)
-                                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                    }.build()
-                                    session.setRepeatingRequest(req, null, handler)
-                                } catch (e: Exception) {
-                                    Log.w(TAG, "Camera request failed", e)
-                                    failed.set(true)
-                                } finally {
-                                    done.countDown()
-                                }
-                            }
-
-                            override fun onConfigureFailed(session: CameraCaptureSession) {
-                                failed.set(true)
-                                done.countDown()
-                            }
-                        }, handler)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Camera session failed", e)
-                        failed.set(true)
-                        done.countDown()
-                    }
-                }
-
-                override fun onDisconnected(device: CameraDevice) {
-                    failed.set(true)
-                    runCatching { device.close() }
-                    done.countDown()
-                }
-
-                override fun onError(device: CameraDevice, error: Int) {
-                    Log.w(TAG, "Camera error $error")
-                    failed.set(true)
-                    runCatching { device.close() }
-                    done.countDown()
-                }
-            }, handler)
-
-            val deadline = SystemClock.elapsedRealtime() + 8_000L
-            var doneReached = false
-            while (!doneReached) {
-                ensureCaptureActive(scope, noticeId)
-                if (done.await(100, TimeUnit.MILLISECONDS)) {
-                    doneReached = true
-                } else if (SystemClock.elapsedRealtime() >= deadline) {
-                    throw CaptureException("capture_failed", "camera did not respond")
-                }
-            }
-            ensureCaptureActive(scope, noticeId)
-            if (failed.get()) throw CaptureException("capture_failed", "camera capture failed")
-            return result.get() ?: throw CaptureException("capture_failed", "no image captured")
-        } finally {
-            aborted.set(true)
-            runCatching { sessionRef.getAndSet(null)?.close() }
-            runCatching { deviceRef.getAndSet(null)?.close() }
-            runCatching { reader.close() }
-            runCatching { thread.quitSafely() }
-        }
-    }
-
-    private fun selectRecorderSize(map: android.hardware.camera2.params.StreamConfigurationMap?): Size {
-        val sizes = runCatching { map?.getOutputSizes(MediaRecorder::class.java) }.getOrNull()
-        return sizes?.minByOrNull { abs(it.width * it.height - TARGET_W * TARGET_H) } ?: Size(TARGET_W, TARGET_H)
-    }
-
-    @Suppress("DEPRECATION")
-    private fun newRecorder(): MediaRecorder = MediaRecorder()
-
     private fun hasPermission(ctx: Context, permission: String): Boolean =
         ctx.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     private data class SavedFile(val uri: String, val path: String)
 
+    /** Saves one capture and prunes old ones beyond [keep]. Returns null if it could not be saved. */
     @Suppress("DEPRECATION")
-    private fun saveBytes(
+    private fun saveMedia(
         ctx: Context,
-        bytes: ByteArray,
-        name: String,
+        extension: String,
         mime: String,
         collection: Uri,
         relativePath: String,
         keep: Int,
+        write: (OutputStream) -> Unit,
     ): SavedFile? {
+        // pruneCaptures finds captures by this prefix.
+        val name = "$CAPTURE_PREFIX${System.currentTimeMillis()}.$extension"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -617,44 +430,13 @@ object CameraModule : DeviceCommandModule {
         }
         val uri = ctx.contentResolver.insert(collection, values) ?: return null
         return try {
-            ctx.contentResolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
+            ctx.contentResolver.openOutputStream(uri)?.use(write)
                 ?: throw IOException("openOutputStream returned null")
             markComplete(ctx, uri)
             pruneCaptures(ctx, collection, keep)
             SavedFile(uri.toString(), File(Environment.getExternalStorageDirectory(), "$relativePath/$name").absolutePath)
         } catch (e: Exception) {
-            Log.w(TAG, "Could not save captured photo", e)
-            runCatching { ctx.contentResolver.delete(uri, null, null) }
-            null
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun saveFile(
-        ctx: Context,
-        file: File,
-        name: String,
-        mime: String,
-        collection: Uri,
-        relativePath: String,
-        keep: Int,
-    ): SavedFile? {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val uri = ctx.contentResolver.insert(collection, values) ?: return null
-        return try {
-            ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out) }
-            } ?: throw IOException("openOutputStream returned null")
-            markComplete(ctx, uri)
-            pruneCaptures(ctx, collection, keep)
-            SavedFile(uri.toString(), File(Environment.getExternalStorageDirectory(), "$relativePath/$name").absolutePath)
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not save captured video", e)
+            Log.w(TAG, "Could not save capture ($mime)", e)
             runCatching { ctx.contentResolver.delete(uri, null, null) }
             null
         }

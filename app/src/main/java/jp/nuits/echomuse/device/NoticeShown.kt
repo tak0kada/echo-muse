@@ -8,6 +8,8 @@ internal class NoticeShownTracker {
     private var focused = false
     private var pendingId = ""
 
+    val isShown: Boolean get() = resumed && focused
+
     fun setPendingId(id: String) {
         pendingId = id
     }
@@ -27,7 +29,7 @@ internal class NoticeShownTracker {
 
     /** Returns the pending id once, only after both resume and window focus. */
     fun takeConfirmedId(): String? {
-        if (!resumed || !focused || pendingId.isEmpty()) return null
+        if (!isShown || pendingId.isEmpty()) return null
         return pendingId.also { pendingId = "" }
     }
 }

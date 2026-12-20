@@ -22,8 +22,5 @@ internal fun cameraBooleanParam(params: JSONObject, name: String, default: Boole
     }
 }
 
-internal fun captureIdsToPrune(idsOldestFirst: List<Long>, keep: Int): List<Long> {
-    if (keep <= 0) return idsOldestFirst
-    if (idsOldestFirst.size <= keep) return emptyList()
-    return idsOldestFirst.take(idsOldestFirst.size - keep)
-}
+internal fun captureIdsToPrune(idsOldestFirst: List<Long>, keep: Int): List<Long> =
+    idsOldestFirst.dropLast(keep.coerceAtLeast(0))
