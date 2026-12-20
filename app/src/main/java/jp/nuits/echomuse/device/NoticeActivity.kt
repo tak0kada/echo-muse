@@ -20,7 +20,6 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -43,8 +42,10 @@ class NoticeActivity : Activity() {
         const val SHOW_CONFIRM_TIMEOUT_MS = 2_000L
 
         private val nextRequestId = AtomicLong()
-        private val pendingShown = ConcurrentHashMap<String, (Boolean) -> Unit>()
         private val confirmHandler by lazy { Handler(Looper.getMainLooper()) }
+        private val shownCallbacks = NoticeShownCallbacks { delayMs, action ->
+            confirmHandler.postDelayed(action, delayMs)
+        }
 
         /** Callbacks for whoever launched a notice (e.g. alarms that track dismissal). */
         @Volatile
@@ -70,10 +71,7 @@ class NoticeActivity : Activity() {
         ): Boolean {
             val requestId = if (onShown != null) {
                 val id = "notice-${nextRequestId.incrementAndGet()}"
-                pendingShown[id] = onShown
-                confirmHandler.postDelayed({
-                    pendingShown.remove(id)?.invoke(false)
-                }, SHOW_CONFIRM_TIMEOUT_MS)
+                shownCallbacks.register(id, SHOW_CONFIRM_TIMEOUT_MS, onShown)
                 id
             } else {
                 ""
@@ -92,7 +90,7 @@ class NoticeActivity : Activity() {
                 )
                 true
             } catch (e: Exception) {
-                if (requestId.isNotEmpty()) pendingShown.remove(requestId)?.invoke(false)
+                if (requestId.isNotEmpty()) shownCallbacks.fail(requestId)
                 Log.w(TAG, "Could not show notice", e)
                 false
             }
@@ -100,11 +98,11 @@ class NoticeActivity : Activity() {
 
         private fun confirmShown(id: String) {
             if (id.isEmpty()) return
-            pendingShown.remove(id)?.invoke(true)
+            shownCallbacks.confirm(id)
         }
     }
 
-    private var confirmId = ""
+    private val shownTracker = NoticeShownTracker()
 
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
@@ -135,24 +133,31 @@ class NoticeActivity : Activity() {
             reportDismissed(byUser = false)
             stopSound()
             apply(intent)
-            if (hasWindowFocus()) confirmCurrentNotice()
+            confirmCurrentNotice()
         }
     }
 
     override fun onResume() {
         super.onResume()
+        shownTracker.onResume()
+        shownTracker.onWindowFocusChanged(hasWindowFocus())
         confirmCurrentNotice()
+    }
+
+    override fun onPause() {
+        shownTracker.onPause()
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        shownTracker.onWindowFocusChanged(hasFocus)
         if (hasFocus) confirmCurrentNotice()
     }
 
     private fun confirmCurrentNotice() {
-        val id = confirmId
-        if (id.isEmpty()) return
-        confirmId = ""
+        val id = shownTracker.takeConfirmedId()
+        if (id.isNullOrEmpty()) return
         confirmShown(id)
     }
 
@@ -195,7 +200,7 @@ class NoticeActivity : Activity() {
     private fun apply(intent: Intent) {
         dismissedReported = false
         noticeId = intent.getStringExtra(EXTRA_NOTICE_ID) ?: ""
-        confirmId = intent.getStringExtra(EXTRA_CONFIRM_ID) ?: ""
+        shownTracker.setPendingId(intent.getStringExtra(EXTRA_CONFIRM_ID) ?: "")
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val body = intent.getStringExtra(EXTRA_BODY) ?: ""
         titleView.text = title
