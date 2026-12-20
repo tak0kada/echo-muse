@@ -64,7 +64,15 @@ SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部
    adb shell pm grant jp.nuits.echomuse android.permission.CAMERA
    ```
 
-5. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
+5. この LineageOS では、物理シャッターを開けると Android のシステムカメラが自動起動する。Echo Muse からカメラを使う場合は、必要に応じてシステムカメラを無効化する（戻すときは `pm enable`）。
+
+   ```sh
+   adb shell pm disable-user --user 0 com.android.camera2
+   # 戻す場合
+   adb shell pm enable com.android.camera2
+   ```
+
+6. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
 
 SwitchBot や Nature Remo などの外部連携の設定は、後続 PR で定義する。
 
