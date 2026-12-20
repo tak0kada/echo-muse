@@ -32,7 +32,7 @@
 依頼テンプレート（`<...>` を置換）:
 
 ~~~text
-<owner>/<repo> の PR #<番号> を独立レビュアーとしてレビューして。
+<owner>/<repo> の PR #<番号> をレビューしてください。
 - base: <base ブランチ> (<base の完全 SHA>) / head: <head の完全 SHA>
 - 見るもの: `git diff <base の完全 SHA>...<head の完全 SHA>`（PR は `gh pr diff <番号> --repo <owner>/<repo>` と本文）、`docs/fork-changes.md`、実行した検証コマンドと結果。head SHA が上記と一致することを確認する。
 - 観点: 要件、バグ、回帰、秘密情報、壊れた状態のコミット、並列作業への影響
