@@ -23,20 +23,21 @@
 ## レビュー
 
 - `dev` に入れるすべての変更（文書のみの変更を含む）は、実装したエージェントとは別の AI または人のレビューを1回以上受ける。文書のみは観点を絞ってよいが省略しない。
-- ローカル commit を作成してから `<base>...<head>` の差分で依頼し、実装者の結論は渡さない。レビュアーは読み取り専用（編集・commit・push・switch・reset・rebase をしない）。
+- ローカル commit を作成してから `<base>...<head>` の差分で依頼し、実装者の結論は渡さない。レビュアーは読み取り専用（編集・commit・push・switch・reset・rebase をしない）。PR へのレビューコメント投稿は可。
 - 指摘は blocker / should / nit、`file:line`、根拠、最小修正案。指摘がなければ残るリスクを書き、最後に Ready / Not ready を明記する。
-- レビュー対象の base/head SHA と結果を PR コメントまたは作業報告に残す。内容変更や競合解消後は変更部分を再レビューする。
+- レビュー対象の base/head SHA と結果は PR コメントに残す。投稿できない場合（PR 作成前を含む）は端末に出力し、依頼者が PR に貼る。内容変更や競合解消後は変更部分を再レビューする。
 - 利用者の了承後に、最終 head SHA を `--match-head-commit` で指定して "Create a merge commit" でマージする。
 
 依頼テンプレート（`<...>` を置換）:
 
 ~~~text
 <owner>/<repo> の PR #<番号> を独立レビュアーとしてレビューして。
-- base: <base ブランチ> / head: <head の完全 SHA>
-- 見るもの: `git diff <base>...<head>`（PR は `gh pr diff <番号> --repo <owner>/<repo>` と本文）、`docs/fork-changes.md`、実行した検証コマンドと結果。head SHA が上記と一致することを確認する。
+- base: <base ブランチ> (<base の完全 SHA>) / head: <head の完全 SHA>
+- 見るもの: `git diff <base の完全 SHA>...<head の完全 SHA>`（PR は `gh pr diff <番号> --repo <owner>/<repo>` と本文）、`docs/fork-changes.md`、実行した検証コマンドと結果。head SHA が上記と一致することを確認する。
 - 観点: 要件、バグ、回帰、秘密情報、壊れた状態のコミット、並列作業への影響
-- 規則: 編集・commit・push・switch・reset・rebase はしない
+- 規則: 編集・commit・push・switch・reset・rebase はしない。PR へのレビューコメント投稿は可
 - 出力: blocker / should / nit（file:line・根拠・最小修正案）、残るリスク、最後に Ready / Not ready
+- 記録: 結果は `gh pr comment <番号> --repo <owner>/<repo> --body-file -` で PR に投稿する。投稿できない場合は端末に出力し、依頼者が PR に貼る。確認した base/head SHA を明記する。秘密情報の値は書かず、file:line と種類だけを書く。標準入力が使えない環境では、リポジトリ外の UTF-8 ファイルを `--body-file <file>` で渡す
 ~~~
 
 ## 並列作業と事故防止
