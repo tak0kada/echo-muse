@@ -49,7 +49,7 @@ fork 独自スキル。公式 Gadget SDK には本家の `muse-upstream-sync` �
      --title "sync: 本家 $new_upstream を取り込む" --body "本家の固定 SHA: $new_upstream"
    ~~~
 
-4. 独立レビューを受け、結果を PR コメントに残す（依頼文と記録方法は `docs/fork-policy.md`）。内容を変更した場合は新しい head SHA で再レビューを受ける。利用者の了承後、"Create a merge commit" で `dev` にマージする。
+4. 独立レビューを受け、結果を PR コメントに残す（依頼文と記録方法は `docs/fork-policy.md`）。内容変更や競合解消後は、新しい head SHA で変更部分の再レビューを受け、結果を同様に残す。利用者の了承後、"Create a merge commit" で `dev` にマージする。
 
    ~~~bash
    gh pr merge <PR番号> --repo tak0kada/echo-muse --merge --match-head-commit <承認したhead SHA>
