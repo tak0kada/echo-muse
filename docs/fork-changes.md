@@ -6,4 +6,5 @@
 
 - 運用基盤（初期整備）: `AGENTS.md`、`.gitattributes`、`docs/fork-policy.md`、`docs/fork-changes.md`、`.agents/skills/fork-upstream-sync/SKILL.md`。fork のブランチ運用、レビュー、本家同期の手順を定義。制限なし。
 - 端末コマンド共通基盤（PR #2）: `app/src/main/java/jp/nuits/echomuse/device/`、`docs/device-commands.md`、`.agents/skills/fork-device-commands/SKILL.md`。端末コマンド登録・実行基盤、`CommandScope`、通知画面と読み上げ、ペアリング所有者確認を追加。制限: 個別コマンドは後続 PR。シェル、任意の画面操作、無音撮影、解錠は対象外。変更した本家ファイル: `app/src/main/java/jp/nuits/echomuse/service/EchoMuseService.kt`、`app/src/main/AndroidManifest.xml`、`.gitignore`、`docs/muse-protocol-scope.md`、`.agents/skills/muse-upstream-sync/SKILL.md`。
-- 端末コマンド（未マージ）: アラーム、画面、音量/状態、カメラ、アプリ操作を `dev` にマージした PR から順に追記する。SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部ハブ経由を別途検討する。
+- カメラ撮影（PR #5）: `app/src/main/java/jp/nuits/echomuse/device/CameraModule.kt`、`CameraOptions.kt`、`docs/device-commands.md`。`camera.snapshot`（640x480 以下の JPEG、`Pictures/EchoMuse` に保存、物理シャッター閉時は通知）と `camera.clip`（1〜10秒、音声あり既定、`Movies/EchoMuse` に保存）を追加。制限: 明示依頼時のみ、撮影前の通知とシャッター/開始停止音必須、最新20枚・5本まで自動保持、無音・連続録画なし。変更した本家ファイル: `app/src/main/AndroidManifest.xml`、`app/src/main/java/jp/nuits/echomuse/device/DeviceCommands.kt`、`docs/device-commands.md`。
+- 端末コマンド（未マージ）: アラーム、画面、音量/状態、アプリ操作を `dev` にマージした PR から順に追記する。SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部ハブ経由を別途検討する。

@@ -10,6 +10,7 @@ Muse は、端末が `link.register` の `commands_v2` で登録したコマン�
 - コマンドはバックグラウンドで実行する。モジュールは `DeviceResult.ok(payload)` または `DeviceResult.error(code, message)` を返す。例外は呼び出し側で `internal_error` に変換する。
 - コマンドの実行中にペアリングが変わることがある。モジュールは `CommandScope` を受け取り、操作の直前に毎回 `ensureValid()` を呼ぶ。ペアリングの解除後や再ペアリング後は処理を中断し、`unpaired` を返す。
 - 全画面の表示は `NoticeActivity` に集約し、アラーム、メッセージ、撮影通知で共用する。アラーム音はアラーム用の音量で鳴らす。読み上げには Android の TTS を使い、日本語音声がなければ文字だけを表示する。読み上げ中はアラーム音を止め、終了や失敗の通知を受けたら再開する。
+- 撮影は利用者が明示的に依頼したときだけ行う。通知画面が表示されたことを確認してからカメラを開き、静止画は `Pictures/EchoMuse`、動画は `Movies/EchoMuse` に保存する。保存するのは最新の静止画20枚・動画5本までとし、古い撮影ファイルから自動で削除する。
 - Muse が実行できる操作は意図的に絞る。シェル、ユーザー補助サービス、スマートロックの解錠、無音の撮影は提供しない。
 
 ## コマンド
@@ -26,7 +27,8 @@ Muse は、端末が `link.register` の `commands_v2` で登録したコマン�
 | `screen.brightness` | 明るさの読み取り、`percent` による設定 | 約1%が下限。`WRITE_SETTINGS` が必要 |
 | `audio.volume` | メディア音量とアラーム音量の読み取り、`percent` による設定 | |
 | `device.status` | マイクのミュート、通話、画面、音量、周囲の照度の読み取り | 読み取り専用。Muse からミュートは解除できない |
-| `camera.snapshot` | 640x480 以下の JPEG 1枚と平均輝度 | 先に画面で通知し、表示できなければ撮影しない。シャッター音あり、連写なし |
+| `camera.snapshot` | 640x480 以下の JPEG 1枚と平均輝度。既定で `Pictures/EchoMuse` に保存し、`save=false` で保存を省略 | 先に画面で通知し、表示できなければ撮影しない。シャッター音あり、連写なし。撮影後にも完了通知を出す。物理シャッターで黒い画像になった場合は `likely_shutter_closed` を返し、シャッターを開けるよう画面で通知する |
+| `camera.clip` | 1〜10秒（既定5秒）の MP4 動画を `Movies/EchoMuse` に保存。音声は既定で含み、`include_audio=false` で無音にできる | 先に画面で通知し、表示できなければ録画しない。開始・停止音あり。録画中のペアリング解除で停止し、ファイルを残さない。最大10秒、20MB |
 | `app.list` / `app.launch` | アプリ名またはパッケージ名でアプリを起動 | ランチャーに表示されるアプリの通常起動のみ |
 | `media.control` | 再生、一時停止、再生と一時停止の切り替え、次、前、停止のメディアキー | |
 
@@ -56,7 +58,7 @@ SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部
    adb shell appops set jp.nuits.echomuse WRITE_SETTINGS allow
    ```
 
-4. `camera.snapshot` を使う場合は、カメラを許可する。
+4. `camera.snapshot` / `camera.clip` を使う場合は、カメラを許可する。`camera.clip` の音声あり録画にはマイク権限（`RECORD_AUDIO`）も必要。
 
    ```sh
    adb shell pm grant jp.nuits.echomuse android.permission.CAMERA
@@ -73,5 +75,6 @@ SwitchBot や Nature Remo などの外部連携の設定は、後続 PR で定�
 - トークンや署名をログや応答に含めない。
 - 通信にはタイムアウトがあり、メインスレッドでは実行しない。画面の操作はメインスレッドに渡す。
 - 端末の再起動後やアプリの更新後もアラームが残る。登録し直す処理は、サービスの初期化時に `DeviceCommands.onAppStart` から呼ばれる。
-- 危険な操作を含まない。解錠、ランチャーにないアプリの起動、画面通知とシャッター音のない撮影はできない。
+- 危険な操作を含まない。解錠、ランチャーにないアプリの起動、画面通知とシャッター音のない撮影はできない。動画は1回10秒までで、連続録画やバックグラウンドでの無通知録画をしない。
+- 撮影ファイルは MediaStore の `Pictures/EchoMuse` / `Movies/EchoMuse` に保存し、一時ファイルを残さない。保存に失敗した場合はエラーを返す。
 - マニフェストの変更は、各機能に必要なものだけにする。
