@@ -64,7 +64,8 @@ internal class CameraSession(
             manager.openCamera(cameraId, DeviceCallback(surface, template), handler)
         } catch (e: Exception) {
             synchronized(this) { opening = false }
-            throw e
+            Log.w(TAG, "Could not open camera", e)
+            throw CaptureException("capture_failed", "could not open camera: ${e.javaClass.simpleName}")
         }
     }
 

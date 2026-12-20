@@ -46,8 +46,9 @@ import kotlin.math.abs
  * Still photos and short video clips on explicit request. Never silent: each capture waits for a
  * full-screen notice to be visible and focused, keeps that notice alive until capture ends, and
  * aborts if the user closes it or the pairing owner changes. It plays shutter/recording sounds and
- * saves results in MediaStore with a bounded retention count. A dark photo reports an ambiguous
- * shutter/lighting condition rather than assuming the privacy shutter is closed.
+ * saves results in MediaStore with a bounded retention count. A dark photo is classified with the
+ * ambient light sensor as a dark room, a likely shutter/lens obstruction, or unknown when no
+ * ambient reading is available.
  *
  * Needs `adb shell pm grant jp.nuits.echomuse android.permission.CAMERA` and, for video with audio,
  * RECORD_AUDIO.

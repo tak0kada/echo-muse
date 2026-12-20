@@ -95,7 +95,10 @@ class NoticeActivity : Activity() {
             noticeId: String = "",
             onShown: ((Boolean) -> Unit)? = null,
         ): Boolean {
-            if (noticeId.isNotEmpty()) dismissedNotices.remove(noticeId)
+            if (noticeId.isNotEmpty() && dismissedNotices.remove(noticeId)) {
+                onShown?.invoke(false)
+                return false
+            }
             val requestId = if (onShown != null) {
                 val id = "notice-${nextRequestId.incrementAndGet()}"
                 shownCallbacks.register(id, SHOW_CONFIRM_TIMEOUT_MS, onShown)
