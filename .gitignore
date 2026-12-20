@@ -7,6 +7,9 @@ local.properties
 *.iml
 .idea/
 
+# Cloud integration credentials (see docs/device-commands.md)
+integrations.json
+
 /.cache/
 /tools/interop/.venv/
 __pycache__/
