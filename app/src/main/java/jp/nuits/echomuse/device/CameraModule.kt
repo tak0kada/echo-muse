@@ -101,7 +101,7 @@ object CameraModule : DeviceCommandModule {
         if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
         val noticeId = newNoticeId()
         try {
-            if (!showCaptureNotice(ctx, scope, noticeId, "撮影します", "Muse の依頼でカメラを1枚撮影します")) {
+            if (!showCaptureNotice(ctx, scope, noticeId, "撮影します", "Muse の依頼で写真を1枚撮影します")) {
                 throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so no photo was taken")
             }
             ensureCaptureActive(scope, noticeId)
