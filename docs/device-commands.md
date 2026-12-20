@@ -62,23 +62,9 @@ SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部
    adb shell pm grant jp.nuits.echomuse android.permission.CAMERA
    ```
 
-5. SwitchBot や Nature Remo を使う場合は、PC で `integrations.json` を作り、アプリの専用領域にコピーする。このファイルは Git の管理対象外にしてある。
+5. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
 
-   ```json
-   {
-     "switchbot": { "token": "...", "secret": "..." },
-     "nature": { "token": "..." }
-   }
-   ```
-
-   ```sh
-   adb push integrations.json /data/local/tmp/integrations.json
-   adb shell run-as jp.nuits.echomuse cp /data/local/tmp/integrations.json files/integrations.json
-   adb shell rm /data/local/tmp/integrations.json
-   ```
-
-   PC 側のファイルは、安全な場所で保管しないなら削除する。
-6. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
+SwitchBot や Nature Remo などの外部連携の設定は、後続 PR で定義する。
 
 ## レビュー時の確認項目
 

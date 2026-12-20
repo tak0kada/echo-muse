@@ -20,6 +20,8 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-screen notice shared by device features: alarms and timers (ringing), messages
@@ -37,11 +39,25 @@ class NoticeActivity : Activity() {
         const val EXTRA_SPEAK = "speak"
         const val EXTRA_TIMEOUT_SEC = "timeout_sec"
         const val EXTRA_NOTICE_ID = "notice_id"
+        const val EXTRA_CONFIRM_ID = "confirm_id"
+        const val SHOW_CONFIRM_TIMEOUT_MS = 2_000L
+
+        private val nextRequestId = AtomicLong()
+        private val pendingShown = ConcurrentHashMap<String, (Boolean) -> Unit>()
+        private val confirmHandler by lazy { Handler(Looper.getMainLooper()) }
 
         /** Callbacks for whoever launched a notice (e.g. alarms that track dismissal). */
         @Volatile
         var onDismissed: ((noticeId: String, byUser: Boolean) -> Unit)? = null
 
+        /**
+         * Starts the notice. [onShown] receives true after the notice window is resumed and
+         * focused, or false if starting fails or display is not confirmed within
+         * [SHOW_CONFIRM_TIMEOUT_MS]. Callers that require a visible notice must wait for
+         * onShown(true) before continuing.
+         *
+         * @return true if startActivity was accepted; this alone does not confirm display.
+         */
         fun show(
             ctx: Context,
             title: String,
@@ -50,23 +66,45 @@ class NoticeActivity : Activity() {
             speak: Boolean = false,
             timeoutSec: Int = 30,
             noticeId: String = "",
-        ): Boolean = try {
-            ctx.startActivity(
-                Intent(ctx, NoticeActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    .putExtra(EXTRA_TITLE, title)
-                    .putExtra(EXTRA_BODY, body)
-                    .putExtra(EXTRA_RING, ring)
-                    .putExtra(EXTRA_SPEAK, speak)
-                    .putExtra(EXTRA_TIMEOUT_SEC, timeoutSec)
-                    .putExtra(EXTRA_NOTICE_ID, noticeId)
-            )
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not show notice", e)
-            false
+            onShown: ((Boolean) -> Unit)? = null,
+        ): Boolean {
+            val requestId = if (onShown != null) {
+                val id = "notice-${nextRequestId.incrementAndGet()}"
+                pendingShown[id] = onShown
+                confirmHandler.postDelayed({
+                    pendingShown.remove(id)?.invoke(false)
+                }, SHOW_CONFIRM_TIMEOUT_MS)
+                id
+            } else {
+                ""
+            }
+            return try {
+                ctx.startActivity(
+                    Intent(ctx, NoticeActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        .putExtra(EXTRA_TITLE, title)
+                        .putExtra(EXTRA_BODY, body)
+                        .putExtra(EXTRA_RING, ring)
+                        .putExtra(EXTRA_SPEAK, speak)
+                        .putExtra(EXTRA_TIMEOUT_SEC, timeoutSec)
+                        .putExtra(EXTRA_NOTICE_ID, noticeId)
+                        .putExtra(EXTRA_CONFIRM_ID, requestId)
+                )
+                true
+            } catch (e: Exception) {
+                if (requestId.isNotEmpty()) pendingShown.remove(requestId)?.invoke(false)
+                Log.w(TAG, "Could not show notice", e)
+                false
+            }
+        }
+
+        private fun confirmShown(id: String) {
+            if (id.isEmpty()) return
+            pendingShown.remove(id)?.invoke(true)
         }
     }
+
+    private var confirmId = ""
 
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
@@ -97,7 +135,25 @@ class NoticeActivity : Activity() {
             reportDismissed(byUser = false)
             stopSound()
             apply(intent)
+            if (hasWindowFocus()) confirmCurrentNotice()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        confirmCurrentNotice()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) confirmCurrentNotice()
+    }
+
+    private fun confirmCurrentNotice() {
+        val id = confirmId
+        if (id.isEmpty()) return
+        confirmId = ""
+        confirmShown(id)
     }
 
     private fun buildLayout() {
@@ -139,6 +195,7 @@ class NoticeActivity : Activity() {
     private fun apply(intent: Intent) {
         dismissedReported = false
         noticeId = intent.getStringExtra(EXTRA_NOTICE_ID) ?: ""
+        confirmId = intent.getStringExtra(EXTRA_CONFIRM_ID) ?: ""
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val body = intent.getStringExtra(EXTRA_BODY) ?: ""
         titleView.text = title
