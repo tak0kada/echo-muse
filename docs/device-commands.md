@@ -64,7 +64,7 @@ SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部
 
 5. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
 
-SwitchBot や Nature Remo などの外部連携の設定は、後続 PR で定義する。
+SwitchBot や Nature Remo は直接実装せず、Home Assistant または外部ハブ経由の設定を後続 PR で定義する。
 
 ## レビュー時の確認項目
 
