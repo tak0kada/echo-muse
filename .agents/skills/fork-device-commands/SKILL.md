@@ -8,6 +8,7 @@ description: 【fork 独自】tak0kada/echo-muse で追加した Muse 向け端�
 このスキルは fork（`tak0kada/echo-muse`）で追加したもので、本家（`nuitsjp/echo-muse`）にはない。
 公式 Gadget SDK への追随には、本家の `muse-upstream-sync` を使う。
 作業ブランチは `origin/dev` から切り、`dev` 宛ての PR にする。積み重ね PR は作らない。
+レビュー依頼と結果の記録は `docs/fork-policy.md` に従い、結果は PR コメントに残す。変更後は新しい head SHA で再レビューを受ける。
 
 1. `docs/device-commands.md` を読み、設計、制限、レビュー時の確認項目を把握する。
 2. `app/src/main/java/jp/nuits/echomuse/device/` に `DeviceCommandModule` を作るか、既存のモジュールを変更する。
