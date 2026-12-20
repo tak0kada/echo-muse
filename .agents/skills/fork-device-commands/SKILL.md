@@ -1,12 +1,13 @@
 ---
 name: fork-device-commands
-description: 【fork 独自】tak0kada/echo-muse で追加した Muse 向け端末コマンド（アラーム、画面、音量、SwitchBot、Nature Remo、カメラ、アプリ操作）を追加・変更する。
+description: 【fork 独自】tak0kada/echo-muse で追加した Muse 向け端末コマンド（アラーム、画面、音量、カメラ、アプリ操作）を追加・変更する。
 ---
 
 # fork 独自の端末コマンドの追加と変更
 
 このスキルは fork（`tak0kada/echo-muse`）で追加したもので、本家（`nuitsjp/echo-muse`）にはない。
 公式 Gadget SDK への追随には、本家の `muse-upstream-sync` を使う。
+作業ブランチは `origin/dev` から切り、`dev` 宛ての PR にする。積み重ね PR は作らない。
 
 1. `docs/device-commands.md` を読み、設計、制限、レビュー時の確認項目を把握する。
 2. `app/src/main/java/jp/nuits/echomuse/device/` に `DeviceCommandModule` を作るか、既存のモジュールを変更する。

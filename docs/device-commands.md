@@ -4,10 +4,6 @@ Muse は、端末が `link.register` の `commands_v2` で登録したコマン�
 本家のコマンドは `device.health` と `display.card` だけで、アラームの設定、照明の操作、端末の状態の読み取りはできない。
 この文書では、追加したコマンドの構成、Echo Show 5 での設定手順、レビュー時の確認項目を説明する。
 
-## ブランチ
-
-機能ごとに PR を分け、すべて `origin/dev` を base にする。共通基盤（`DeviceCommands`、`CommandScope`、`NoticeActivity`、`IntegrationSecrets`、この文書）を先に `dev` にマージしてから、機能ごとの PR を出す。積み重ね PR と `integration/device-commands` は使わず、ビルドして端末に入れるのは `dev` を使う。
-
 ## 設計
 
 - `device/DeviceCommands.kt` が `DeviceCommandModule` の一覧を持つ。機能を追加するときは、モジュールを1つ作り、一覧に1行足す。サービスは各モジュールの仕様を `commands_v2` に、案内文を `device.guide` にまとめる。コマンド名の重複は起動時に検出して失敗させる。
@@ -18,7 +14,7 @@ Muse は、端末が `link.register` の `commands_v2` で登録したコマン�
 
 ## コマンド
 
-以下の一覧には、後続の機能別 PR で追加する予定のコマンドを含む。本 PR（`feat/device-commands`）は共通基盤のみで、コマンドは追加しない。
+以下の一覧には、後続の機能別 PR で追加する予定のコマンドを含む。共通基盤には個別コマンドは登録されていない。
 
 | コマンド | 動作 | 制限 |
 | --- | --- | --- |
