@@ -11,6 +11,10 @@ import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.ImageReader
 import android.media.MediaActionSound
@@ -63,7 +67,7 @@ object CameraModule : DeviceCommandModule {
     private val nextNoticeId = AtomicLong()
 
     override val guide: String = """
-- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a notice and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image sets likely_shutter_closed=true; it may be a dark room or the privacy shutter closed, so tell the user to check the shutter if they expected a brighter photo.
+- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a notice and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_or_obstructed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_or_obstructed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter/lens may be obstructed.
 - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a notice and start/stop sounds, and saves MP4 under Movies/EchoMuse. Never records continuously or silently."""
 
     override fun specs(): Map<String, JSONObject> = linkedMapOf(
@@ -100,17 +104,32 @@ object CameraModule : DeviceCommandModule {
             val jpeg = captureStill(ctx, guard)
             guard.ensureActive()
             val payload = snapshotPayload(ctx, jpeg, includeImage, save)
-            if (payload.getBoolean("likely_shutter_closed")) {
-                showCompletionNotice(
+            when (payload.optString("dark_reason", "")) {
+                "shutter_or_obstructed" -> showCompletionNotice(
+                    ctx,
+                    guard,
+                    "シャッターが閉じている可能性があります",
+                    "室内は明るいのに画像が暗いため、物理シャッターが閉じているかレンズが塞がれている可能性があります。確認してから、もう一度お試しください",
+                    timeoutSec = 4,
+                )
+                "dark_room" -> showCompletionNotice(
+                    ctx,
+                    guard,
+                    "部屋が暗いようです",
+                    "画像が暗く、室内の照度も低いため、照明が消えている可能性があります。照明をつけてから、もう一度お試しください",
+                    timeoutSec = 4,
+                )
+                "unknown" -> showCompletionNotice(
                     ctx,
                     guard,
                     "画像が暗いか、シャッターが閉じています",
                     "暗い部屋か、物理シャッターが閉じている可能性があります。シャッターを確認してから、もう一度お試しください",
                     timeoutSec = 4,
                 )
-            } else {
-                val body = if (save) "写真を保存しました" else "写真は保存していません"
-                showCompletionNotice(ctx, guard, "撮影しました", body, timeoutSec = 3)
+                else -> {
+                    val body = if (save) "写真を保存しました" else "写真は保存していません"
+                    showCompletionNotice(ctx, guard, "撮影しました", body, timeoutSec = 3)
+                }
             }
             payload
         }
@@ -311,12 +330,16 @@ object CameraModule : DeviceCommandModule {
         }
         try {
             val mean = meanLuma(bmp)
+            val ambientLux = if (mean < DARK_LUMA_THRESHOLD) readAmbientLux(ctx) else null
+            val darkReason = darkReasonFor(mean, ambientLux)
             val out = JSONObject()
                 .put("width", bmp.width)
                 .put("height", bmp.height)
                 .put("mean_brightness", mean)
-                .put("likely_shutter_closed", mean < 6)
+                .put("likely_shutter_closed", likelyShutterClosed(mean, ambientLux))
                 .put("saved", save)
+            if (ambientLux != null) out.put("ambient_lux", ambientLux.toDouble())
+            if (darkReason != null) out.put("dark_reason", darkReason)
             if (!includeImage && !save) return out
             val bytes = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
             if (includeImage) {
@@ -359,6 +382,30 @@ object CameraModule : DeviceCommandModule {
             y += stepY
         }
         return if (n == 0) 0 else (sum / n).toInt()
+    }
+
+    private fun readAmbientLux(ctx: Context): Float? {
+        val sm = ctx.getSystemService(SensorManager::class.java) ?: return null
+        val sensor = sm.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return null
+        val done = CountDownLatch(1)
+        val value = AtomicReference<Float?>(null)
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (event.sensor.type != Sensor.TYPE_LIGHT || event.values.isEmpty()) return
+                if (value.compareAndSet(null, event.values[0])) done.countDown()
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+        return try {
+            sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_NORMAL, Handler(Looper.getMainLooper()))
+            if (done.await(700, TimeUnit.MILLISECONDS)) value.get() else null
+        } catch (e: Exception) {
+            Log.w(TAG, "Ambient light sensor unavailable", e)
+            null
+        } finally {
+            runCatching { sm.unregisterListener(listener) }
+        }
     }
 
     private fun showCaptureNotice(ctx: Context, guard: CaptureGuard, title: String, body: String): Boolean {
