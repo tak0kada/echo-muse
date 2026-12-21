@@ -1,7 +1,7 @@
 # Muse 向け端末コマンド
 
 Muse は、端末が `link.register` の `commands_v2` で登録したコマンドを `link.invoke` で呼び出す。
-本家のコマンドは `device.health` と `display.card` だけで、アラームの設定、照明の操作、端末の状態の読み取りはできない。
+本家のコマンド（`device.health`、`display.card`、音量・明るさ・メディア操作。一覧は [muse-protocol-scope.md](muse-protocol-scope.md)）では、アラームの設定、撮影、端末の状態の読み取りはできない。
 この文書では、追加したコマンドの構成、Echo Show 5 での設定手順、レビュー時の確認項目を説明する。
 
 ## 設計
