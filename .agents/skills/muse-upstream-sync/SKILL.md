@@ -24,5 +24,5 @@ python scripts/build_wakeword.py --commit $sha
 4. 全検証成功後に `mise run upstream:set-baseline -- $sha` を実行し、`mise run verify-interop` と `mise run upstream:check` で再確認する。
 
 上流のシェルスクリプトは実行しない。executor.py、fileops.py、system.run を取り込まない。
-公開コマンドは device.health、display.card、device.guide に限定する。
+公開コマンドは device.health、display.card、device.guide と、この fork（tak0kada/echo-muse）で追加した docs/device-commands.md の端末コマンドに限定する。fork の端末コマンドは上流 SDK との差分として扱わず、追随作業で削除しない。
 実機の認証情報、pairing.json、SDK トークンを参照・変更・コピーしない。検証には合成データを使う。

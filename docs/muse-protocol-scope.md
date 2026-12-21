@@ -10,7 +10,7 @@ synoa の基準更新は独立して行う。両製品で結果が異なる場�
 
 - 通信と認証は Noise XX、Protobuf、BLE、Pairing v5、VM 選択、API、Link を対象にする。
 - 音声、映像、アバター、RTC、ウェイクワードを追跡する。RTC は Python による SRTP と SRTCP の復号、STUN のバイト比較、JOIN の Thrift Compact フィールド検査を行う。音声は公式イベントごとの発話判定とサンプルレートを比較する。
-- チャット本文の抽出、汎用的な端末の遠隔操作、Wi-Fi 設定、他機種のファームウェアは対象外。`device.health`、`display.card`、`device.guide` と以下のコマンドを公開する。
+- チャット本文の抽出、汎用的な端末の遠隔操作、Wi-Fi 設定、他機種のファームウェアは対象外。`device.health`、`display.card`、`device.guide` と以下のコマンドを公開する。この fork（`tak0kada/echo-muse`）では [device-commands.md](device-commands.md) の端末コマンドも公開する。
 
 ## メディア再生
 
