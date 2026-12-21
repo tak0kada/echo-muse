@@ -47,7 +47,7 @@ import kotlin.math.abs
  * full-screen notice to be visible and focused, keeps that notice alive until capture ends, and
  * aborts if the user closes it or the pairing owner changes. It plays shutter/recording sounds and
  * saves results in MediaStore with a bounded retention count. A dark photo is classified with the
- * ambient light sensor as a dark room, a likely shutter/lens obstruction, or unknown when no
+ * ambient light sensor as a dark room, a likely closed shutter, or unknown when no
  * ambient reading is available.
  *
  * Needs `adb shell pm grant jp.nuits.echomuse android.permission.CAMERA` and, for video with audio,
@@ -68,7 +68,7 @@ object CameraModule : DeviceCommandModule {
     private val nextNoticeId = AtomicLong()
 
     override val guide: String = """
-- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a notice and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_or_obstructed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_or_obstructed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter/lens may be obstructed.
+- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a notice and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_closed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_closed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter may be closed.
 - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a notice and start/stop sounds, and saves MP4 under Movies/EchoMuse. Never records continuously or silently."""
 
     override fun specs(): Map<String, JSONObject> = linkedMapOf(
@@ -106,11 +106,11 @@ object CameraModule : DeviceCommandModule {
             guard.ensureActive()
             val payload = snapshotPayload(ctx, guard, jpeg, includeImage, save)
             when (payload.optString("dark_reason", "")) {
-                "shutter_or_obstructed" -> showCompletionNotice(
+                "shutter_closed" -> showCompletionNotice(
                     ctx,
                     guard,
                     "シャッターが閉じている可能性があります",
-                    "室内は明るいのに画像が暗いです。シャッター/レンズを確認してください",
+                    "室内は明るいのに画像が暗いです。シャッターを確認してください",
                     timeoutSec = 4,
                 )
                 "dark_room" -> showCompletionNotice(
@@ -124,7 +124,7 @@ object CameraModule : DeviceCommandModule {
                     ctx,
                     guard,
                     "画像が暗いです",
-                    "シャッター/照明を確認してください",
+                    "シャッターと照明を確認してください",
                     timeoutSec = 4,
                 )
                 else -> {

@@ -43,7 +43,7 @@ class CameraOptionsTest {
     @Test
     fun darkReasonUsesAmbientLight() {
         assertNull(darkReasonFor(6, 100f))
-        assertEquals("shutter_or_obstructed", darkReasonFor(2, 30f))
+        assertEquals("shutter_closed", darkReasonFor(2, 30f))
         assertEquals("dark_room", darkReasonFor(2, 3f))
         assertEquals("unknown", darkReasonFor(2, null))
         assertEquals("unknown", darkReasonFor(2, -1f))

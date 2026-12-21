@@ -27,7 +27,7 @@ Muse は、端末が `link.register` の `commands_v2` で登録したコマン�
 | `screen.brightness` | 明るさの読み取り、`percent` による設定 | 約1%が下限。`WRITE_SETTINGS` が必要 |
 | `audio.volume` | メディア音量とアラーム音量の読み取り、`percent` による設定 | |
 | `device.status` | マイクのミュート、通話、画面、音量、周囲の照度の読み取り | 読み取り専用。Muse からミュートは解除できない |
-| `camera.snapshot` | 640x480 以下の JPEG 1枚と平均輝度。既定で `Pictures/EchoMuse` に保存し、`save=false` で保存を省略 | 先に画面で通知し、表示できなければ撮影しない。通知は撮影終了まで維持し、閉じられたら `notice_closed` で中止。シャッター音あり、連写なし。撮影後にも完了通知を出す。画像が暗い場合は照度センサーも読み、`dark_reason` を `shutter_or_obstructed`（室内が明るい）、`dark_room`（室内も暗い）、`unknown`（照度取得不可）のいずれかで返す。`likely_shutter_closed` は `shutter_or_obstructed` と `unknown` のとき true |
+| `camera.snapshot` | 640x480 以下の JPEG 1枚と平均輝度。既定で `Pictures/EchoMuse` に保存し、`save=false` で保存を省略 | 先に画面で通知し、表示できなければ撮影しない。通知は撮影終了まで維持し、閉じられたら `notice_closed` で中止。シャッター音あり、連写なし。撮影後にも完了通知を出す。画像が暗い場合は照度センサーも読み、`dark_reason` を `shutter_closed`（室内が明るい）、`dark_room`（室内も暗い）、`unknown`（照度取得不可）のいずれかで返す。`likely_shutter_closed` は `shutter_closed` と `unknown` のとき true |
 | `camera.clip` | 1〜10秒（既定5秒）の MP4 動画を `Movies/EchoMuse` に保存。音声は既定で含み、`include_audio=false` で無音にできる | 先に画面で通知し、表示できなければ録画しない。通知は録画終了まで維持し、閉じられたら中止。開始・停止音あり。音声ありはハードウェアミュートで `mic_muted`、Muse 通話中は `busy`。録画中のペアリング解除で停止し、ファイルを残さない。最大10秒、20MB |
 | `app.list` / `app.launch` | アプリ名またはパッケージ名でアプリを起動 | ランチャーに表示されるアプリの通常起動のみ |
 | `media.control` | 再生、一時停止、再生と一時停止の切り替え、次、前、停止のメディアキー | |
