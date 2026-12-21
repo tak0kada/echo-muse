@@ -254,6 +254,7 @@ internal class RealtimeVoiceCall(
         const val MAX_AUDIO_BYTES = SAMPLE_RATE * 2 * 4
         const val MAX_PLAYBACK_BYTES = SAMPLE_RATE * 2 * 5
         const val MAX_HELD_PLAYBACK_BYTES = SAMPLE_RATE * 2 * 30
+        const val MAX_DEVICE_HOLD_DRAIN_MS = 45_000L
         const val SETTLE_MS = 250L
 
         private val ISO_MS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
@@ -738,9 +739,16 @@ internal class RealtimeVoiceCall(
         }
     }
 
+    /**
+     * Lets queued voice finish after the call ends remotely. A device hold does not use up the
+     * 5.2 s allowance: the wait resumes when the hold ends, extended by the voice queued meanwhile.
+     */
     private suspend fun drainPlayback() {
         remoteEnded = true
-        val deadline = System.currentTimeMillis() + 5200L
+        val holdLimit = System.currentTimeMillis() + MAX_DEVICE_HOLD_DRAIN_MS
+        while (heldByDevice && System.currentTimeMillis() < holdLimit) delay(FRAME_MS)
+        val queuedMs = synchronized(lock) { playbackBytes } * 1000L / (SAMPLE_RATE * 2)
+        val deadline = System.currentTimeMillis() + queuedMs + 5200L
         while (System.currentTimeMillis() < deadline) {
             val hasWork = synchronized(lock) { playbackQueue.isNotEmpty() } ||
                 sinkRef.queuedBytes > 0 ||
