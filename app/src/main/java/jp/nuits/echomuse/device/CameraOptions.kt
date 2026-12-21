@@ -18,10 +18,7 @@ internal fun cameraClipDurationSeconds(params: JSONObject): Int? {
 
 internal fun cameraBooleanParam(params: JSONObject, name: String, default: Boolean): Boolean? {
     if (!params.has(name) || params.isNull(name)) return default
-    return when (val raw = params.opt(name)) {
-        is Boolean -> raw
-        else -> null
-    }
+    return params.opt(name) as? Boolean
 }
 
 internal fun captureIdsToPrune(idsOldestFirst: List<Long>, keep: Int): List<Long> =
@@ -37,7 +34,6 @@ internal fun darkReasonFor(meanLuma: Int, ambientLux: Float?): String? {
     return if (ambientLux >= LIT_ROOM_LUX_THRESHOLD) "shutter_closed" else "dark_room"
 }
 
-internal fun likelyShutterClosed(meanLuma: Int, ambientLux: Float?): Boolean {
-    val reason = darkReasonFor(meanLuma, ambientLux)
-    return reason == "shutter_closed" || reason == "unknown"
-}
+/** True for a dark photo that the ambient light sensor does not explain as a dark room. */
+internal fun likelyShutterClosed(darkReason: String?): Boolean =
+    darkReason == "shutter_closed" || darkReason == "unknown"

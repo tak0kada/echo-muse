@@ -76,28 +76,25 @@ class NoticeActivity : Activity() {
         fun dismissNotice(noticeId: String) {
             if (noticeId.isEmpty()) return
             dismissedNotices.add(noticeId)
-            Handler(Looper.getMainLooper()).post {
-                val activity = activeActivity
-                if (activity != null && activity.noticeId == noticeId) {
-                    dismissedNotices.remove(noticeId)
-                    activity.finish()
-                }
+            onNotice(noticeId) {
+                dismissedNotices.remove(noticeId)
+                it.finish()
             }
         }
 
         fun setCountdown(noticeId: String, seconds: Int?) {
-            if (noticeId.isEmpty()) return
-            Handler(Looper.getMainLooper()).post {
-                val activity = activeActivity
-                if (activity != null && activity.noticeId == noticeId) activity.showCountdown(seconds)
-            }
+            if (noticeId.isNotEmpty()) onNotice(noticeId) { it.showCountdown(seconds) }
         }
 
         fun setRecording(noticeId: String, remainingSec: Int?) {
-            if (noticeId.isEmpty()) return
-            Handler(Looper.getMainLooper()).post {
+            if (noticeId.isNotEmpty()) onNotice(noticeId) { it.showRecording(remainingSec) }
+        }
+
+        /** Runs [block] on the main thread if the notice with [noticeId] is the active one. */
+        private fun onNotice(noticeId: String, block: (NoticeActivity) -> Unit) {
+            mainHandler.post {
                 val activity = activeActivity
-                if (activity != null && activity.noticeId == noticeId) activity.showRecording(remainingSec)
+                if (activity != null && activity.noticeId == noticeId) block(activity)
             }
         }
 
@@ -105,7 +102,7 @@ class NoticeActivity : Activity() {
             if (noticeId.isEmpty()) return null
             val latch = CountDownLatch(1)
             val result = AtomicReference<Bitmap?>(null)
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 val activity = activeActivity
                 val view = if (activity != null && activity.noticeId == noticeId) activity.previewView else null
                 if (view != null && view.isAvailable) {
@@ -286,7 +283,7 @@ class NoticeActivity : Activity() {
                         val surface = Surface(st)
                         previewSurface?.release()
                         previewSurface = surface
-                        publishPreview(surface)
+                        CapturePreview.publish(noticeId, surface)
                     }
 
                     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
@@ -401,10 +398,6 @@ class NoticeActivity : Activity() {
         view.setTransform(matrix)
     }
 
-    private fun publishPreview(surface: Surface) {
-        if (noticeId.isNotEmpty() && surface.isValid) CapturePreview.publish(noticeId, surface)
-    }
-
     private fun showCountdown(seconds: Int?) {
         val view = countdownView ?: return
         if (seconds == null || seconds <= 0) {
@@ -429,14 +422,14 @@ class NoticeActivity : Activity() {
         dismissedReported = false
         noticeId = intent.getStringExtra(EXTRA_NOTICE_ID) ?: ""
         if (noticeId.isNotEmpty() && dismissedNotices.remove(noticeId)) {
-            Handler(Looper.getMainLooper()).post { finish() }
+            mainHandler.post { finish() }
             return
         }
         shownTracker.setPendingId(intent.getStringExtra(EXTRA_CONFIRM_ID) ?: "")
         showCountdown(null)
         showRecording(null)
         if (intent.getBooleanExtra(EXTRA_PREVIEW, false)) {
-            previewSurface?.takeIf { it.isValid }?.let { publishPreview(it) }
+            previewSurface?.let { CapturePreview.publish(noticeId, it) }
         }
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val body = intent.getStringExtra(EXTRA_BODY) ?: ""
@@ -541,10 +534,9 @@ class NoticeActivity : Activity() {
             activeActivity = null
             visibleNoticeId = ""
         }
-        CapturePreview.release(noticeId, previewSurface)
+        CapturePreview.release(noticeId)
         previewSurface?.release()
         previewSurface = null
-        CapturePreview.release(noticeId)
         reportDismissed(byUser = false)
         stopSound()
         super.onDestroy()

@@ -345,7 +345,8 @@ internal class RealtimeVoiceCall(
 
     /**
      * While held, the microphone is not sent and Muse's voice is dropped instead of played, so a
-     * camera clip neither prompts replies nor records them. The call itself stays open.
+     * camera clip neither prompts replies nor records them. The silence timeout is paused too;
+     * the call itself stays open.
      */
     fun setDeviceHold(held: Boolean) {
         if (heldByDevice == held) return
@@ -855,7 +856,7 @@ internal class RealtimeVoiceCall(
                 return
             }
             val thinking = synchronized(lock) { working || activeTurns.isNotEmpty() }
-            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || isSpeakingOrResponseOpen())) {
+            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || heldByDevice || isSpeakingOrResponseOpen())) {
                 stopRequested.complete("idle_timeout")
                 return
             }

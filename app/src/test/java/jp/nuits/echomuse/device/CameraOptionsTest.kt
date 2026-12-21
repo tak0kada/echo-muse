@@ -51,9 +51,9 @@ class CameraOptionsTest {
 
     @Test
     fun likelyShutterClosedExcludesKnownDarkRoom() {
-        assertEquals(false, likelyShutterClosed(10, 30f))
-        assertEquals(true, likelyShutterClosed(2, 30f))
-        assertEquals(false, likelyShutterClosed(2, 3f))
-        assertEquals(true, likelyShutterClosed(2, null))
+        assertEquals(false, likelyShutterClosed(darkReasonFor(10, 30f)))
+        assertEquals(true, likelyShutterClosed(darkReasonFor(2, 30f)))
+        assertEquals(false, likelyShutterClosed(darkReasonFor(2, 3f)))
+        assertEquals(true, likelyShutterClosed(darkReasonFor(2, null)))
     }
 }

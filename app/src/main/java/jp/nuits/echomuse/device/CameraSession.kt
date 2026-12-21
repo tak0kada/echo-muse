@@ -76,14 +76,23 @@ internal class CameraSession(
     }
 
     /** Switches the repeating request on the already open session without closing the preview. */
-    fun setRepeating(surfaces: List<Surface>, template: Int) {
+    fun setRepeating(surfaces: List<Surface>, template: Int) = submit { d, s ->
+        s.setRepeatingRequest(buildRequest(d, surfaces, template), null, handler)
+    }
+
+    /** Sends one capture request to [surfaces] on the open session; the repeating request keeps running. */
+    fun capture(surfaces: List<Surface>, template: Int) = submit { d, s ->
+        s.capture(buildRequest(d, surfaces, template), null, handler)
+    }
+
+    private fun submit(request: (CameraDevice, CameraCaptureSession) -> Unit) {
         val d: CameraDevice
         val s: CameraCaptureSession
         synchronized(this) {
             d = device ?: throw CaptureException("capture_failed", "camera is not open")
             s = session ?: throw CaptureException("capture_failed", "camera session is not ready")
         }
-        failOnException("Camera request failed") { applyRepeating(d, s, surfaces, template) }
+        failOnException("Camera request failed") { request(d, s) }
         if (failed) throw CaptureException("capture_failed", "camera request failed")
     }
 
@@ -121,8 +130,9 @@ internal class CameraSession(
         }
     }
 
-    private fun applyRepeating(d: CameraDevice, s: CameraCaptureSession, surfaces: List<Surface>, template: Int) {
-        val builder = d.createCaptureRequest(template).apply {
+    /** Full sensor crop and no stabilization, so preview, photo and video share one field of view. */
+    private fun buildRequest(d: CameraDevice, surfaces: List<Surface>, template: Int): CaptureRequest =
+        d.createCaptureRequest(template).apply {
             surfaces.forEach { addTarget(it) }
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             val stabModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
@@ -132,9 +142,7 @@ internal class CameraSession(
             characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
                 set(CaptureRequest.SCALER_CROP_REGION, it)
             }
-        }
-        s.setRepeatingRequest(builder.build(), null, handler)
-    }
+        }.build()
 
     private fun startStreaming(
         d: CameraDevice,
@@ -151,7 +159,7 @@ internal class CameraSession(
                     return
                 }
                 failOnException("Camera request failed") {
-                    applyRepeating(d, s, repeatingTargets, template)
+                    s.setRepeatingRequest(buildRequest(d, repeatingTargets, template), null, handler)
                     ready.countDown()
                 }
             }

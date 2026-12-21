@@ -5,19 +5,6 @@ internal class CallSilenceTimer(private val onCountdown: (Int) -> Unit) {
     private var timeoutMs = 7_000L
     private var sinceMs: Long? = null
     private var displayed = 0
-    private var externalHolds = 0
-
-    @Synchronized
-    fun beginExternalHold() {
-        externalHolds += 1
-        sinceMs = null
-    }
-
-    @Synchronized
-    fun endExternalHold() {
-        externalHolds = (externalHolds - 1).coerceAtLeast(0)
-        sinceMs = null
-    }
 
     @Synchronized
     fun speech() {
@@ -35,7 +22,7 @@ internal class CallSilenceTimer(private val onCountdown: (Int) -> Unit) {
 
     @Synchronized
     fun expired(busy: Boolean, nowMs: Long = System.nanoTime() / 1_000_000): Boolean {
-        if (busy || externalHolds > 0) {
+        if (busy) {
             sinceMs = null
             if (timeoutMs == 7_000L) timeoutMs = 15_000L
         } else if (sinceMs == null) {
