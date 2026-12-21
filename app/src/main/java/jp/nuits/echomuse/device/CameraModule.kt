@@ -40,7 +40,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.concurrent.thread
 import kotlin.math.abs
 
 /**
@@ -194,7 +193,8 @@ object CameraModule : DeviceCommandModule {
      * and recorder before it returns, because the notice is closed right after it.
      *
      * In a voice call Muse finishes speaking first and stays quiet from the capture screen until the
-     * completion notice closes; its comment on the result then plays on the Muse screen.
+     * completion notice closes. The result is returned only then, so Muse's comment on it starts
+     * after the hold and plays on the Muse screen.
      */
     private fun withCapture(
         ctx: Context,
@@ -222,8 +222,7 @@ object CameraModule : DeviceCommandModule {
             val noticeId = "${guard.noticeId}-done"
             NoticeActivity.dismissNotice(guard.noticeId)
             postNotice(ctx, scope, completion.title, completion.body, completion.timeoutSec, noticeId)
-            callHold?.let { releaseAfterNotice(it, noticeId, completion.timeoutSec) }
-            callHold = null
+            if (callHold != null) awaitNoticeClosed(noticeId, completion.timeoutSec)
             return DeviceResult.ok(payload)
         } catch (e: CaptureException) {
             return DeviceResult.error(e.code, e.message ?: "")
@@ -237,19 +236,16 @@ object CameraModule : DeviceCommandModule {
         }
     }
 
-    /** Resumes the voice call once the completion notice [noticeId] has closed. */
-    private fun releaseAfterNotice(callHold: AutoCloseable, noticeId: String, timeoutSec: Int) {
-        thread(name = "echomuse-capture-release", isDaemon = true) {
-            val start = SystemClock.elapsedRealtime()
-            val deadline = start + timeoutSec * 1000L + 1_000L
-            // The notice takes a moment to appear; stop waiting for it after 2 s.
-            while (!NoticeActivity.isNoticeVisible(noticeId) && SystemClock.elapsedRealtime() < start + 2_000L) {
-                Thread.sleep(50)
-            }
-            while (NoticeActivity.isNoticeVisible(noticeId) && SystemClock.elapsedRealtime() < deadline) {
-                Thread.sleep(50)
-            }
-            callHold.close()
+    /** Waits until the completion notice [noticeId] has appeared and closed again. */
+    private fun awaitNoticeClosed(noticeId: String, timeoutSec: Int) {
+        val start = SystemClock.elapsedRealtime()
+        val deadline = start + timeoutSec * 1000L + 1_000L
+        // The notice takes a moment to appear; stop waiting for it after 2 s.
+        while (!NoticeActivity.isNoticeVisible(noticeId) && SystemClock.elapsedRealtime() < start + 2_000L) {
+            Thread.sleep(50)
+        }
+        while (NoticeActivity.isNoticeVisible(noticeId) && SystemClock.elapsedRealtime() < deadline) {
+            Thread.sleep(50)
         }
     }
 
