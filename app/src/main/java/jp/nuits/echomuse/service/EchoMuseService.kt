@@ -2062,8 +2062,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     /** Public view of the hardware mic-mute state for device command modules. */
     fun isHardwareMicMuted(): Boolean = _state.value.hardwareMicMuted
 
-    /** Whether a Muse voice or video call is in progress, for device command modules. */
-    fun isInCall(): Boolean = isCallActive
+    /** Whether a Muse video call is in progress. Its audio cannot be held during a capture. */
+    fun isInVideoCall(): Boolean = isCallActive && currentVideoCall != null
 
     /**
      * Gives the microphone to a device capture such as a camera clip: stops wake-word capture and,

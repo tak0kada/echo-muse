@@ -176,6 +176,7 @@ class NoticeActivity : Activity() {
 
     private val shownTracker = NoticeShownTracker()
     private var previewView: TextureView? = null
+    private var previewLayout = false
     private var previewSurface: Surface? = null
     private var countdownView: TextView? = null
     private var recordingIndicator: View? = null
@@ -210,6 +211,14 @@ class NoticeActivity : Activity() {
         if (intent != null) {
             reportDismissed(byUser = false)
             stopSound()
+            setIntent(intent)
+            // A reused notice switching between capture and plain layouts needs its own views.
+            if (intent.getBooleanExtra(EXTRA_PREVIEW, false) != previewLayout) {
+                CapturePreview.release(noticeId)
+                previewSurface?.release()
+                previewSurface = null
+                buildLayout()
+            }
             apply(intent)
             updateNoticeVisibility()
             confirmCurrentNotice()
@@ -250,6 +259,11 @@ class NoticeActivity : Activity() {
 
     private fun buildLayout() {
         val showPreview = intent?.getBooleanExtra(EXTRA_PREVIEW, false) == true
+        previewLayout = showPreview
+        previewView = null
+        countdownView = null
+        recordingIndicator = null
+        recordingLabel = null
         titleView = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = if (showPreview) 24f else 40f

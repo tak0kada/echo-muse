@@ -71,7 +71,7 @@ object CameraModule : DeviceCommandModule {
 
     override val guide: String = """
 - Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a live preview notice with a 3-second countdown and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_closed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_closed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter may be closed.
-    - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a live preview notice with a 3-second countdown, a red REC indicator while recording, and start/stop sounds. A preflight frame rejects a likely closed shutter. Call it directly from an ongoing voice call, the same way as camera.snapshot: do not end or hand off the call first. The device keeps the call open while it records with its own microphone and returns the result to the same conversation. Saves MP4 under Movies/EchoMuse and returns thumbnail_jpeg_base64 of the first frame because video itself is not sent to the model. Never records continuously or silently."""
+    - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a live preview notice with a 3-second countdown, a red REC indicator while recording, and start/stop sounds. A preflight frame rejects a likely closed shutter. Call it directly from an ongoing voice call, the same way as camera.snapshot: do not end or hand off the call first. The device keeps the call open while it records with its own microphone and returns the result to the same conversation. Saves MP4 under Movies/EchoMuse and returns thumbnail_jpeg_base64, a preview still taken just before recording, because video itself is not sent to the model. Audio clips are refused with busy during a video call (use a voice call or include_audio=false). Never records continuously or silently."""
 
     override fun specs(): Map<String, JSONObject> = linkedMapOf(
         "camera.snapshot" to spec("Take one photo with the Echo Show camera, only when the user explicitly asks. Returns a small JPEG (base64) and its average brightness. Saves the image under Pictures/EchoMuse by default.") {
@@ -114,7 +114,7 @@ object CameraModule : DeviceCommandModule {
                 )
                 "dark_room" -> Triple("部屋が暗いようです", "照明が消えている可能性があります。照明をつけて再試行してください", 4)
                 "unknown" -> Triple("画像が暗いです", "シャッターと照明を確認してください", 4)
-                else -> Triple("撮影しました", if (save) "写真を保存しました" else "写真は保存していません", 3)
+                else -> Triple("撮影しました", if (save) "写真をPictures/EchoMuseに保存しました" else "写真は保存していません", 3)
             }
             showCompletionNotice(ctx, guard, title, body, timeoutSec)
             payload
@@ -134,6 +134,9 @@ object CameraModule : DeviceCommandModule {
         }
         if (includeAudio && EchoMuseRuntime.isHardwareMicMuted()) {
             return DeviceResult.error("mic_muted", "the hardware microphone switch is muted")
+        }
+        if (includeAudio && EchoMuseRuntime.isInVideoCall()) {
+            return DeviceResult.error("busy", "a clip with audio cannot be recorded during a video call; use a voice call or include_audio=false")
         }
         val audioLabel = if (includeAudio) "（音声あり）" else ""
         val body = "Muse の依頼で ${durationSec} 秒の動画を撮影します${audioLabel}"
@@ -199,7 +202,7 @@ object CameraModule : DeviceCommandModule {
         title: String,
         body: String,
         notCaptured: String,
-        block: (CaptureGuard, Surface?) -> JSONObject,
+        block: (CaptureGuard, Surface) -> JSONObject,
     ): JSONObject {
         if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
         val guard = CaptureGuard(scope, "camera-${nextNoticeId.incrementAndGet()}")
@@ -210,6 +213,9 @@ object CameraModule : DeviceCommandModule {
             guard.ensureActive()
             val preview = CapturePreview.await(guard.noticeId, PREVIEW_TIMEOUT_MS)
             guard.ensureActive()
+            if (preview == null) {
+                throw CaptureException("indicator_unavailable", "the camera preview could not be shown, so $notCaptured")
+            }
             return DeviceResult.ok(block(guard, preview))
         } catch (e: CaptureException) {
             return DeviceResult.error(e.code, e.message ?: "")
@@ -233,7 +239,7 @@ object CameraModule : DeviceCommandModule {
         temp: File,
         durationSec: Int,
         includeAudio: Boolean,
-        preview: Surface?,
+        preview: Surface,
     ): JSONObject {
         val cm = ctx.getSystemService(CameraManager::class.java)
         val cameraId = firstCameraId(cm)
@@ -253,9 +259,9 @@ object CameraModule : DeviceCommandModule {
             rec.prepareClip(if (includeAudio) videoTemp else temp, size, durationSec)
             CameraSession(cm, cameraId, guard).use { camera ->
                 camera.open(
-                    listOfNotNull(rec.surface, preview),
+                    listOf(rec.surface, preview),
                     CameraDevice.TEMPLATE_RECORD,
-                    repeatingTargets = listOfNotNull(preview),
+                    repeatingTargets = listOf(preview),
                 )
                 runCountdown(guard)
                 camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
@@ -271,14 +277,17 @@ object CameraModule : DeviceCommandModule {
                     audioSuspended = true
                     audio = openClipAudio()
                 }
+                guard.ensureActive()
                 try {
                     rec.start()
                 } catch (e: Exception) {
                     Log.w(TAG, "Clip start failed", e)
                     throw CaptureException("capture_failed", "could not start recording")
                 }
+                // Before the recorder target streams; a failure here leaves reset() to stop the recorder.
+                guard.ensureActive()
                 try {
-                    camera.setRepeating(listOfNotNull(rec.surface, preview), CameraDevice.TEMPLATE_RECORD)
+                    camera.setRepeating(listOf(rec.surface, preview), CameraDevice.TEMPLATE_RECORD)
                     audio?.begin()
                     NoticeActivity.setRecording(guard.noticeId, durationSec)
                     playSound(MediaActionSound.START_VIDEO_RECORDING)
@@ -353,7 +362,7 @@ object CameraModule : DeviceCommandModule {
     }
 
     /** Streams only the preview during the countdown, then sends one JPEG capture request. */
-    private fun capturePhotoWithCountdown(ctx: Context, guard: CaptureGuard, preview: Surface?): ByteArray {
+    private fun capturePhotoWithCountdown(ctx: Context, guard: CaptureGuard, preview: Surface): ByteArray {
         val cm = ctx.getSystemService(CameraManager::class.java)
         val cameraId = firstCameraId(cm)
         val map = streamMap(cm, cameraId)
@@ -371,9 +380,9 @@ object CameraModule : DeviceCommandModule {
                     }
                 }, camera.handler)
                 camera.open(
-                    listOfNotNull(reader.surface, preview),
+                    listOf(reader.surface, preview),
                     CameraDevice.TEMPLATE_PREVIEW,
-                    repeatingTargets = listOfNotNull(preview),
+                    repeatingTargets = listOf(preview),
                 )
                 runCountdown(guard)
                 camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
