@@ -311,6 +311,12 @@ internal class RealtimeVoiceCall(
     private var heldByServer = false
 
     @Volatile
+    private var heldByDevice = false
+
+    // Guarded by lock: replies whose voice a device hold skips, so none resumes mid-sentence.
+    private val deviceSkippedResponses = LinkedHashSet<String>()
+
+    @Volatile
     private var micEpoch = 0
 
     @Volatile
@@ -339,6 +345,36 @@ internal class RealtimeVoiceCall(
     private lateinit var sinkRef: VoicePcmSink
 
     private class InputGatedException : Exception()
+
+    /**
+     * While held, the microphone is not sent and Muse's voice is skipped, so a capture neither
+     * prompts replies nor records them. A reply that is open or starts during the hold is skipped to
+     * its end; its text is still shown. The silence timeout is paused; the call itself stays open.
+     */
+    fun setDeviceHold(held: Boolean) {
+        if (heldByDevice == held) return
+        micEpoch += 1
+        if (held) synchronized(lock) { replyGate.openResponse?.let { skipResponseLocked(it) } }
+        heldByDevice = held
+        if (held) flushAllPlayback()
+    }
+
+    /** Guarded by lock. */
+    private fun skipResponseLocked(responseId: String) {
+        deviceSkippedResponses.add(responseId)
+        if (deviceSkippedResponses.size > ReplyGate.MAX_IDS) {
+            deviceSkippedResponses.remove(deviceSkippedResponses.first())
+        }
+    }
+
+    /**
+     * Whether Muse is still speaking: its voice is queued or playing, or the reply that carries it is
+     * still open. The open reply covers gaps where streamed audio arrives late.
+     */
+    fun isPlayingVoice(): Boolean {
+        if (!::sinkRef.isInitialized) return false
+        return isSpeakingOrResponseOpen()
+    }
 
     fun requestHangup(reason: String = "user_hangup") {
         stopRequested.complete(reason)
@@ -440,7 +476,7 @@ internal class RealtimeVoiceCall(
     }
 
     private fun isMicGated(): Boolean {
-        if (remoteEnded || heldByServer) return true
+        if (remoteEnded || heldByServer || heldByDevice) return true
         if (!halfDuplex) return false
         val hasQueuedAudible = synchronized(lock) { audibleFrames > 0 }
         val sinkActive = sinkRef.queuedBytes > 0
@@ -619,6 +655,11 @@ internal class RealtimeVoiceCall(
         if (pcm != null && pcm.isNotEmpty()) {
             val allZero = pcm.all { it == 0.toByte() }
             synchronized(lock) {
+                val responseId = ReplyGate.identifier(event.opt("response_id"))
+                if (responseId != null && (heldByDevice || responseId in deviceSkippedResponses)) {
+                    if (heldByDevice) skipResponseLocked(responseId)
+                    return
+                }
                 if (allZero && playbackBytes == 0 && waitingBytes == 0) {
                     if (ready.isCompleted) {
                         replyGate.audioVerdict(event)
@@ -815,6 +856,7 @@ internal class RealtimeVoiceCall(
                 playbackBytes -= removed.pcm.size
                 if (removed.audible) audibleFrames -= 1
             }
+            if (heldByDevice) continue
             val pendingBytes = sinkRef.writePcm(next.pcm)
             val now = System.currentTimeMillis()
             val heldMs = (pendingBytes * 1000L) / (SAMPLE_RATE * 2)
@@ -840,7 +882,7 @@ internal class RealtimeVoiceCall(
                 return
             }
             val thinking = synchronized(lock) { working || activeTurns.isNotEmpty() }
-            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || isSpeakingOrResponseOpen())) {
+            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || heldByDevice || isSpeakingOrResponseOpen())) {
                 stopRequested.complete("idle_timeout")
                 return
             }

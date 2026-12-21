@@ -1,6 +1,7 @@
 package jp.nuits.echomuse.device
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -30,6 +31,19 @@ class NoticeShownTest {
         tracker.onResume()
         tracker.onWindowFocusChanged(true)
         assertEquals("notice-1", tracker.takeConfirmedId())
+    }
+
+    @Test
+    fun isShownRequiresResumeAndFocus() {
+        val tracker = NoticeShownTracker()
+        tracker.onResume()
+        assertFalse(tracker.isShown)
+        tracker.onWindowFocusChanged(true)
+        assertTrue(tracker.isShown)
+        tracker.onPause()
+        assertFalse(tracker.isShown)
+        tracker.onResume()
+        assertFalse(tracker.isShown)
     }
 
     @Test
