@@ -41,6 +41,7 @@ object DeviceCommands {
 
     /** Feature modules. Order only affects the guide text. */
     private val modules: List<DeviceCommandModule> = listOf(
+        CameraModule,
     )
 
     private val modulesByName: Map<String, DeviceCommandModule> = indexByName()
