@@ -6,13 +6,34 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+/** How long to wait for the camera to open, stream or deliver a frame. */
+internal const val CAMERA_TIMEOUT_MS = 8_000L
+
+/** Photos, clips and their thumbnails aim for about this size. */
+internal const val CAPTURE_TARGET_W = 640
+internal const val CAPTURE_TARGET_H = 480
+
+internal fun firstCameraId(cm: CameraManager): String =
+    cm.cameraIdList.firstOrNull() ?: throw CaptureException("camera_unavailable", "no camera found")
+
+internal fun streamMap(cm: CameraManager, cameraId: String): StreamConfigurationMap? =
+    cm.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+
+/** The output size closest in area to 640x480. */
+internal fun nearestCaptureSize(sizes: Array<Size>?): Size =
+    sizes?.minByOrNull { abs(it.width * it.height - CAPTURE_TARGET_W * CAPTURE_TARGET_H) }
+        ?: Size(CAPTURE_TARGET_W, CAPTURE_TARGET_H)
 
 /** A capture failure reported to Muse as `code: message`. */
 internal class CaptureException(val code: String, message: String) : Exception(message)
