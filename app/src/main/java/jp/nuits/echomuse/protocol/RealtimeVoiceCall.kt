@@ -311,6 +311,9 @@ internal class RealtimeVoiceCall(
     private var heldByServer = false
 
     @Volatile
+    private var heldByDevice = false
+
+    @Volatile
     private var micEpoch = 0
 
     @Volatile
@@ -339,6 +342,17 @@ internal class RealtimeVoiceCall(
     private lateinit var sinkRef: VoicePcmSink
 
     private class InputGatedException : Exception()
+
+    /**
+     * While held, the microphone is not sent and Muse's voice is dropped instead of played, so a
+     * camera clip neither prompts replies nor records them. The call itself stays open.
+     */
+    fun setDeviceHold(held: Boolean) {
+        if (heldByDevice == held) return
+        micEpoch += 1
+        heldByDevice = held
+        if (held) flushAllPlayback()
+    }
 
     fun requestHangup(reason: String = "user_hangup") {
         stopRequested.complete(reason)
@@ -440,7 +454,7 @@ internal class RealtimeVoiceCall(
     }
 
     private fun isMicGated(): Boolean {
-        if (remoteEnded || heldByServer) return true
+        if (remoteEnded || heldByServer || heldByDevice) return true
         if (!halfDuplex) return false
         val hasQueuedAudible = synchronized(lock) { audibleFrames > 0 }
         val sinkActive = sinkRef.queuedBytes > 0
@@ -815,6 +829,7 @@ internal class RealtimeVoiceCall(
                 playbackBytes -= removed.pcm.size
                 if (removed.audible) audibleFrames -= 1
             }
+            if (heldByDevice) continue
             val pendingBytes = sinkRef.writePcm(next.pcm)
             val now = System.currentTimeMillis()
             val heldMs = (pendingBytes * 1000L) / (SAMPLE_RATE * 2)

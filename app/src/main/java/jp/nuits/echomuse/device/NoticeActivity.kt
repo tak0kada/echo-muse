@@ -3,7 +3,10 @@ package jp.nuits.echomuse.device
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
@@ -16,12 +19,18 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Full-screen notice shared by device features: alarms and timers (ringing), messages
@@ -40,7 +49,10 @@ class NoticeActivity : Activity() {
         const val EXTRA_TIMEOUT_SEC = "timeout_sec"
         const val EXTRA_NOTICE_ID = "notice_id"
         const val EXTRA_CONFIRM_ID = "confirm_id"
+        const val EXTRA_PREVIEW = "preview"
         const val SHOW_CONFIRM_TIMEOUT_MS = 2_000L
+        private const val PREVIEW_WIDTH = 640
+        private const val PREVIEW_HEIGHT = 480
 
         private val nextRequestId = AtomicLong()
         private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -73,6 +85,37 @@ class NoticeActivity : Activity() {
             }
         }
 
+        fun setCountdown(noticeId: String, seconds: Int?) {
+            if (noticeId.isEmpty()) return
+            Handler(Looper.getMainLooper()).post {
+                val activity = activeActivity
+                if (activity != null && activity.noticeId == noticeId) activity.showCountdown(seconds)
+            }
+        }
+
+        fun setRecording(noticeId: String, remainingSec: Int?) {
+            if (noticeId.isEmpty()) return
+            Handler(Looper.getMainLooper()).post {
+                val activity = activeActivity
+                if (activity != null && activity.noticeId == noticeId) activity.showRecording(remainingSec)
+            }
+        }
+
+        fun capturePreviewBitmap(noticeId: String, timeoutMs: Long): Bitmap? {
+            if (noticeId.isEmpty()) return null
+            val latch = CountDownLatch(1)
+            val result = AtomicReference<Bitmap?>(null)
+            Handler(Looper.getMainLooper()).post {
+                val activity = activeActivity
+                val view = if (activity != null && activity.noticeId == noticeId) activity.previewView else null
+                if (view != null && view.isAvailable) {
+                    result.set(runCatching { view.bitmap }.getOrNull())
+                }
+                latch.countDown()
+            }
+            return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) result.get() else null
+        }
+
         /** Callbacks for whoever launched a notice (e.g. alarms that track dismissal). */
         @Volatile
         var onDismissed: ((noticeId: String, byUser: Boolean) -> Unit)? = null
@@ -93,6 +136,7 @@ class NoticeActivity : Activity() {
             speak: Boolean = false,
             timeoutSec: Int = 30,
             noticeId: String = "",
+            preview: Boolean = false,
             onShown: ((Boolean) -> Unit)? = null,
         ): Boolean {
             if (noticeId.isNotEmpty() && dismissedNotices.remove(noticeId)) {
@@ -117,6 +161,7 @@ class NoticeActivity : Activity() {
                         .putExtra(EXTRA_TIMEOUT_SEC, timeoutSec)
                         .putExtra(EXTRA_NOTICE_ID, noticeId)
                         .putExtra(EXTRA_CONFIRM_ID, requestId)
+                        .putExtra(EXTRA_PREVIEW, preview)
                 )
                 true
             } catch (e: Exception) {
@@ -133,6 +178,11 @@ class NoticeActivity : Activity() {
     }
 
     private val shownTracker = NoticeShownTracker()
+    private var previewView: TextureView? = null
+    private var previewSurface: Surface? = null
+    private var countdownView: TextView? = null
+    private var recordingIndicator: View? = null
+    private var recordingLabel: TextView? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
@@ -202,39 +252,177 @@ class NoticeActivity : Activity() {
     }
 
     private fun buildLayout() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.rgb(12, 16, 24))
-            setPadding(40, 24, 40, 24)
-            setOnClickListener { finishByUser() }
-        }
+        val showPreview = intent?.getBooleanExtra(EXTRA_PREVIEW, false) == true
         titleView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 40f
+            textSize = if (showPreview) 24f else 40f
             typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
+            gravity = if (showPreview) Gravity.START else Gravity.CENTER
+            maxLines = 2
         }
         bodyView = TextView(this).apply {
-            setTextColor(Color.rgb(220, 230, 240))
-            textSize = 24f
-            gravity = Gravity.CENTER
-            maxLines = 6
+            setTextColor(Color.rgb(235, 240, 245))
+            textSize = if (showPreview) 17f else 24f
+            gravity = if (showPreview) Gravity.START else Gravity.CENTER
+            maxLines = if (showPreview) 2 else 6
         }
         closeButton = TextView(this).apply {
             setTextColor(Color.BLACK)
-            textSize = 24f
+            textSize = if (showPreview) 20f else 24f
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 cornerRadius = 40f
-                setColor(Color.rgb(120, 230, 190))
+                setColor(if (showPreview) Color.argb(215, 120, 230, 190) else Color.rgb(120, 230, 190))
             }
             setOnClickListener { finishByUser() }
         }
-        root.addView(titleView, LinearLayout.LayoutParams(-1, -2))
-        root.addView(bodyView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 16 })
-        root.addView(closeButton, LinearLayout.LayoutParams(260, 80).apply { topMargin = 28 })
-        setContentView(root)
+        if (showPreview) {
+            val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+            val texture = TextureView(this).apply {
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                        fitPreview(width, height)
+                        st.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+                        val surface = Surface(st)
+                        previewSurface?.release()
+                        previewSurface = surface
+                        publishPreview(surface)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                        fitPreview(width, height)
+                    }
+
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                        CapturePreview.release(noticeId, previewSurface)
+                        previewSurface?.release()
+                        previewSurface = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                }
+                setOnClickListener { finishByUser() }
+            }
+            previewView = texture
+            frame.addView(texture, FrameLayout.LayoutParams(-1, -1))
+            val density = resources.displayMetrics.density
+            val countdown = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                textSize = 76f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.argb(165, 0, 0, 0))
+                }
+                visibility = View.GONE
+            }
+            countdownView = countdown
+            val countdownSize = (150 * density).toInt()
+            frame.addView(countdown, FrameLayout.LayoutParams(countdownSize, countdownSize, Gravity.CENTER))
+            val indicator = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((12 * density).toInt(), (6 * density).toInt(), (14 * density).toInt(), (6 * density).toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = 24f * density
+                    setColor(Color.argb(165, 0, 0, 0))
+                }
+                visibility = View.GONE
+            }
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.rgb(255, 45, 45))
+                }
+            }
+            indicator.addView(dot, LinearLayout.LayoutParams((18 * density).toInt(), (18 * density).toInt()))
+            val recLabel = TextView(this).apply {
+                text = "REC"
+                setTextColor(Color.WHITE)
+                textSize = 20f
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            indicator.addView(recLabel, LinearLayout.LayoutParams(-2, -2).apply { marginStart = (8 * density).toInt() })
+            recordingLabel = recLabel
+            recordingIndicator = indicator
+            frame.addView(
+                indicator,
+                FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+                    topMargin = (20 * density).toInt()
+                    marginEnd = (24 * density).toInt()
+                },
+            )
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(24, 12, 24, 12)
+                setBackgroundColor(Color.argb(150, 0, 0, 0))
+                setOnClickListener { finishByUser() }
+            }
+            val textColumn = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            textColumn.addView(titleView, LinearLayout.LayoutParams(-1, -2))
+            textColumn.addView(bodyView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 4 })
+            bar.addView(textColumn, LinearLayout.LayoutParams(0, -2, 1f))
+            bar.addView(closeButton, LinearLayout.LayoutParams(150, 56).apply { marginStart = 16 })
+            frame.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            setContentView(frame)
+        } else {
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setBackgroundColor(Color.rgb(12, 16, 24))
+                setPadding(40, 24, 40, 24)
+                setOnClickListener { finishByUser() }
+            }
+            root.addView(titleView, LinearLayout.LayoutParams(-1, -2))
+            root.addView(bodyView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 16 })
+            root.addView(closeButton, LinearLayout.LayoutParams(260, 80).apply { topMargin = 28 })
+            setContentView(root)
+        }
+    }
+
+    /** Center-crops the 4:3 camera image to fill the whole 960x480 display. */
+    private fun fitPreview(width: Int, height: Int) {
+        val view = previewView ?: return
+        if (width <= 0 || height <= 0) return
+        val viewAspect = width.toFloat() / height
+        val bufferAspect = PREVIEW_WIDTH.toFloat() / PREVIEW_HEIGHT
+        val matrix = Matrix()
+        if (viewAspect > bufferAspect) {
+            matrix.setScale(1f, viewAspect / bufferAspect, width / 2f, height / 2f)
+        } else if (viewAspect < bufferAspect) {
+            matrix.setScale(bufferAspect / viewAspect, 1f, width / 2f, height / 2f)
+        }
+        view.setTransform(matrix)
+    }
+
+    private fun publishPreview(surface: Surface) {
+        if (noticeId.isNotEmpty() && surface.isValid) CapturePreview.publish(noticeId, surface)
+    }
+
+    private fun showCountdown(seconds: Int?) {
+        val view = countdownView ?: return
+        if (seconds == null || seconds <= 0) {
+            view.visibility = View.GONE
+        } else {
+            view.text = seconds.toString()
+            view.visibility = View.VISIBLE
+        }
+    }
+
+    private fun showRecording(remainingSec: Int?) {
+        val indicator = recordingIndicator ?: return
+        if (remainingSec == null) {
+            indicator.visibility = View.GONE
+        } else {
+            recordingLabel?.text = "REC 残り${remainingSec.coerceAtLeast(0)}秒"
+            indicator.visibility = View.VISIBLE
+        }
     }
 
     private fun apply(intent: Intent) {
@@ -245,6 +433,11 @@ class NoticeActivity : Activity() {
             return
         }
         shownTracker.setPendingId(intent.getStringExtra(EXTRA_CONFIRM_ID) ?: "")
+        showCountdown(null)
+        showRecording(null)
+        if (intent.getBooleanExtra(EXTRA_PREVIEW, false)) {
+            previewSurface?.takeIf { it.isValid }?.let { publishPreview(it) }
+        }
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val body = intent.getStringExtra(EXTRA_BODY) ?: ""
         titleView.text = title
@@ -348,6 +541,10 @@ class NoticeActivity : Activity() {
             activeActivity = null
             visibleNoticeId = ""
         }
+        CapturePreview.release(noticeId, previewSurface)
+        previewSurface?.release()
+        previewSurface = null
+        CapturePreview.release(noticeId)
         reportDismissed(byUser = false)
         stopSound()
         super.onDestroy()

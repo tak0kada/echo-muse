@@ -20,6 +20,7 @@ import android.media.ImageReader
 import android.media.MediaActionSound
 import android.media.MediaRecorder
 import android.net.Uri
+import android.view.Surface
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -48,7 +49,8 @@ import kotlin.math.abs
  * aborts if the user closes it or the pairing owner changes. It plays shutter/recording sounds and
  * saves results in MediaStore with a bounded retention count. A dark photo is classified with the
  * ambient light sensor as a dark room, a likely closed shutter, or unknown when no
- * ambient reading is available.
+ * ambient reading is available. Video is rejected when a preflight still shows a likely closed
+ * shutter, and returns that still as a thumbnail because the clip itself remains on the device.
  *
  * Needs `adb shell pm grant jp.nuits.echomuse android.permission.CAMERA` and, for video with audio,
  * RECORD_AUDIO.
@@ -57,7 +59,8 @@ object CameraModule : DeviceCommandModule {
     private const val TAG = "EchoMuse"
     private const val TARGET_W = 640
     private const val TARGET_H = 480
-    private const val WARMUP_FRAMES = 6
+    private const val CAPTURE_COUNTDOWN_SEC = 3
+    private const val PREVIEW_TIMEOUT_MS = 1_500L
     private const val MAX_CLIP_BYTES = 20L * 1024L * 1024L
     private const val MAX_SAVED_PHOTOS = 20
     private const val MAX_SAVED_VIDEOS = 5
@@ -68,19 +71,19 @@ object CameraModule : DeviceCommandModule {
     private val nextNoticeId = AtomicLong()
 
     override val guide: String = """
-- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a notice and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_closed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_closed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter may be closed.
-- Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a notice and start/stop sounds, and saves MP4 under Movies/EchoMuse. Never records continuously or silently."""
+- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a live preview notice with a 3-second countdown and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_closed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_closed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter may be closed.
+    - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a live preview notice with a 3-second countdown, a red REC indicator while recording, and start/stop sounds. A preflight frame rejects a likely closed shutter. Call it directly from an ongoing voice call, the same way as camera.snapshot: do not end or hand off the call first. The device keeps the call open while it records with its own microphone and returns the result to the same conversation. Saves MP4 under Movies/EchoMuse and returns thumbnail_jpeg_base64 of the first frame because video itself is not sent to the model. Never records continuously or silently."""
 
     override fun specs(): Map<String, JSONObject> = linkedMapOf(
         "camera.snapshot" to spec("Take one photo with the Echo Show camera, only when the user explicitly asks. Returns a small JPEG (base64) and its average brightness. Saves the image under Pictures/EchoMuse by default.") {
             optional("include_image", "boolean", "false to return only brightness information (default true)")
             optional("save", "boolean", "false to skip saving the image under Pictures/EchoMuse (default true)")
-            timeout(20_000)
+            timeout(25_000)
         },
-        "camera.clip" to spec("Record one short video clip (1-10 seconds) with the Echo Show camera and microphone, only when the user explicitly asks. Saves MP4 under Movies/EchoMuse.") {
+        "camera.clip" to spec("Record one short video clip (1-10 seconds) with the Echo Show camera and microphone, only when the user explicitly asks. Works during a voice call without ending it. Saves MP4 under Movies/EchoMuse.") {
             optional("duration_sec", "integer", "clip length in seconds, 1-10 (default 5)")
             optional("include_audio", "boolean", "false to record without microphone audio (default true)")
-            timeout(35_000)
+            timeout(25_000)
         },
     )
 
@@ -100,9 +103,8 @@ object CameraModule : DeviceCommandModule {
             ?: return DeviceResult.error("invalid_params", "include_image must be boolean")
         val save = cameraBooleanParam(params, "save", true)
             ?: return DeviceResult.error("invalid_params", "save must be boolean")
-        return withCapture(ctx, scope, "撮影します", "Muse の依頼で写真を1枚撮影します", "no photo was taken") { guard ->
-            playSound(MediaActionSound.SHUTTER_CLICK)
-            val jpeg = captureStill(ctx, guard)
+        return withCapture(ctx, scope, "撮影します", "Muse の依頼で写真を1枚撮影します", "no photo was taken") { guard, preview ->
+            val jpeg = capturePhotoWithCountdown(ctx, guard, preview)
             guard.ensureActive()
             val payload = snapshotPayload(ctx, guard, jpeg, includeImage, save)
             when (payload.optString("dark_reason", "")) {
@@ -150,15 +152,17 @@ object CameraModule : DeviceCommandModule {
         if (includeAudio && EchoMuseRuntime.isHardwareMicMuted()) {
             return DeviceResult.error("mic_muted", "the hardware microphone switch is muted")
         }
-        if (includeAudio && EchoMuseRuntime.isInCall()) {
-            return DeviceResult.error("busy", "a Muse call is in progress")
-        }
         val audioLabel = if (includeAudio) "（音声あり）" else ""
         val body = "Muse の依頼で ${durationSec} 秒の動画を撮影します${audioLabel}"
-        return withCapture(ctx, scope, "動画を撮影します", body, "no video was recorded") { guard ->
+        return withCapture(ctx, scope, "動画を撮影します", body, "no video was recorded") { guard, preview ->
             val temp = File(ctx.cacheDir, "echomuse-clip-${System.currentTimeMillis()}.mp4")
+            var audioSuspended = false
             try {
-                val payload = recordClip(ctx, guard, temp, durationSec, includeAudio)
+                if (includeAudio) {
+                    audioSuspended = true
+                    EchoMuseRuntime.suspendAudioForCamera()
+                }
+                val payload = recordClip(ctx, guard, temp, durationSec, includeAudio, preview)
                 guard.ensureActive()
                 val saved = saveMedia(
                     ctx,
@@ -182,9 +186,31 @@ object CameraModule : DeviceCommandModule {
                     .put("file_size", temp.length())
                     .put("saved_uri", saved.uri)
                     .put("saved_path", saved.path)
+                EchoMuseRuntime.autoResumeVoiceCallAfterCamera()
+                payload
             } finally {
+                NoticeActivity.setRecording(guard.noticeId, null)
                 temp.delete()
+                if (audioSuspended) EchoMuseRuntime.resumeAudioAfterCamera()
             }
+        }
+    }
+
+    private fun runCountdown(guard: CaptureGuard) {
+        try {
+            for (remaining in CAPTURE_COUNTDOWN_SEC downTo 1) {
+                guard.ensureActive()
+                NoticeActivity.setCountdown(guard.noticeId, remaining)
+                val until = SystemClock.elapsedRealtime() + 1000L
+                while (true) {
+                    guard.ensureActive()
+                    val left = until - SystemClock.elapsedRealtime()
+                    if (left <= 0L) break
+                    Thread.sleep(minOf(left, 50L))
+                }
+            }
+        } finally {
+            NoticeActivity.setCountdown(guard.noticeId, null)
         }
     }
 
@@ -198,7 +224,7 @@ object CameraModule : DeviceCommandModule {
         title: String,
         body: String,
         notCaptured: String,
-        block: (CaptureGuard) -> JSONObject,
+        block: (CaptureGuard, Surface?) -> JSONObject,
     ): JSONObject {
         if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
         val guard = CaptureGuard(scope, "camera-${nextNoticeId.incrementAndGet()}")
@@ -207,10 +233,15 @@ object CameraModule : DeviceCommandModule {
                 throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so $notCaptured")
             }
             guard.ensureActive()
-            return DeviceResult.ok(block(guard))
+            val preview = CapturePreview.await(guard.noticeId, PREVIEW_TIMEOUT_MS)
+            guard.ensureActive()
+            return DeviceResult.ok(block(guard, preview))
         } catch (e: CaptureException) {
             return DeviceResult.error(e.code, e.message ?: "")
         } finally {
+            NoticeActivity.setCountdown(guard.noticeId, null)
+            NoticeActivity.setRecording(guard.noticeId, null)
+            CapturePreview.release(guard.noticeId)
             NoticeActivity.dismissNotice(guard.noticeId)
             busy.set(false)
         }
@@ -223,6 +254,7 @@ object CameraModule : DeviceCommandModule {
         temp: File,
         durationSec: Int,
         includeAudio: Boolean,
+        preview: Surface?,
     ): JSONObject {
         val cm = ctx.getSystemService(CameraManager::class.java)
         val cameraId = firstCameraId(cm)
@@ -230,18 +262,40 @@ object CameraModule : DeviceCommandModule {
         @Suppress("DEPRECATION")
         val rec = MediaRecorder()
         val recorderFailed = AtomicBoolean(false)
+        val videoTemp = File(temp.parentFile, "${temp.nameWithoutExtension}-video.mp4")
+        var audio: ClipAudioRecorder? = null
         try {
             rec.setOnErrorListener { _, what, extra ->
                 Log.w(TAG, "MediaRecorder error: what=$what extra=$extra")
                 recorderFailed.set(true)
             }
-            rec.prepareClip(temp, size, durationSec, includeAudio)
+            var thumbnail = ""
+            CameraSession(cm, cameraId, guard).use { camera ->
+                camera.open(listOfNotNull(preview), CameraDevice.TEMPLATE_PREVIEW)
+                runCountdown(guard)
+                camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+                guard.ensureActive()
+                val preflight = previewFramePayload(ctx, guard)
+                if (preflight.optString("dark_reason", "") == "shutter_closed") {
+                    throw CaptureException("shutter_closed", "the camera shutter appears to be closed")
+                }
+                thumbnail = preflight.optString("jpeg_base64", "")
+            }
+            guard.ensureActive()
+            // MediaRecorder records video only; audio goes through ClipAudioRecorder (see there).
+            rec.prepareClip(if (includeAudio) videoTemp else temp, size, durationSec)
+            audio = if (includeAudio) openClipAudio() else null
             CameraSession(cm, cameraId, guard).use { camera ->
                 var started = false
                 var stopped = false
                 try {
-                    camera.open(rec.surface, CameraDevice.TEMPLATE_RECORD)
+                    camera.open(
+                        listOfNotNull(rec.surface, preview),
+                        CameraDevice.TEMPLATE_RECORD,
+                        repeatingTargets = listOfNotNull(preview),
+                    )
                     camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+                    guard.ensureActive()
                     try {
                         rec.start()
                     } catch (e: Exception) {
@@ -249,12 +303,27 @@ object CameraModule : DeviceCommandModule {
                         throw CaptureException("capture_failed", "could not start recording")
                     }
                     started = true
+                    Thread.sleep(150)
+                    guard.ensureActive()
+                    camera.setRepeating(
+                        listOfNotNull(rec.surface, preview),
+                        CameraDevice.TEMPLATE_RECORD,
+                    )
+                    audio?.begin()
+                    NoticeActivity.setRecording(guard.noticeId, durationSec)
                     playSound(MediaActionSound.START_VIDEO_RECORDING)
                     val startMs = SystemClock.elapsedRealtime()
                     val limitMs = durationSec * 1000L
+                    var lastShownSec = -1
                     while (SystemClock.elapsedRealtime() - startMs < limitMs) {
                         guard.ensureActive()
-                        if (camera.failed || recorderFailed.get()) break
+                        if (camera.failed || recorderFailed.get() || audio?.failed == true) break
+                        val leftMs = limitMs - (SystemClock.elapsedRealtime() - startMs)
+                        val remainingSec = ((leftMs + 999L) / 1000L).toInt().coerceAtLeast(0)
+                        if (remainingSec != lastShownSec) {
+                            lastShownSec = remainingSec
+                            NoticeActivity.setRecording(guard.noticeId, remainingSec)
+                        }
                         Thread.sleep(50)
                     }
                     val elapsedMs = minOf(SystemClock.elapsedRealtime() - startMs, limitMs)
@@ -262,45 +331,60 @@ object CameraModule : DeviceCommandModule {
                     if (!stopped) throw CaptureException("capture_failed", "could not finish recording")
                     camera.check("camera failed during recording")
                     if (recorderFailed.get()) throw CaptureException("capture_failed", "recorder failed during recording")
-                    return JSONObject()
+                    audio?.let { mic ->
+                        try {
+                            val (format, samples) = mic.finish()
+                            muxClip(videoTemp, format, samples, temp)
+                        } catch (e: IOException) {
+                            Log.w(TAG, "Clip audio could not be added", e)
+                            throw CaptureException("capture_failed", "could not record the microphone audio")
+                        }
+                    }
+                    val out = JSONObject()
                         .put("width", size.width)
                         .put("height", size.height)
                         .put("duration_ms", elapsedMs)
+                    if (thumbnail.isNotEmpty()) out.put("thumbnail_jpeg_base64", thumbnail)
+                    return out
                 } finally {
                     if (started) {
+                        NoticeActivity.setRecording(guard.noticeId, null)
                         if (!stopped) runCatching { rec.stop() }
                         playSound(MediaActionSound.STOP_VIDEO_RECORDING)
                     }
                 }
             }
         } finally {
+            runCatching { audio?.close() }
             // reset() also stops a recording that was aborted.
             runCatching { rec.reset() }
             runCatching { rec.release() }
+            videoTemp.delete()
         }
     }
 
-    private fun MediaRecorder.prepareClip(output: File, size: Size, durationSec: Int, includeAudio: Boolean) {
+    private fun openClipAudio(): ClipAudioRecorder =
+        try {
+            ClipAudioRecorder()
+        } catch (e: Exception) {
+            Log.w(TAG, "Clip microphone could not be opened", e)
+            throw CaptureException("capture_failed", "could not open the microphone")
+        }
+
+    private fun MediaRecorder.prepareClip(output: File, size: Size, durationSec: Int) {
         setVideoSource(MediaRecorder.VideoSource.SURFACE)
-        if (includeAudio) setAudioSource(MediaRecorder.AudioSource.MIC)
         setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         setOutputFile(output.absolutePath)
         setVideoEncoder(MediaRecorder.VideoEncoder.H264)
         setVideoSize(size.width, size.height)
         setVideoFrameRate(24)
         setVideoEncodingBitRate(2_000_000)
-        if (includeAudio) {
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioChannels(1)
-            setAudioSamplingRate(48_000)
-            setAudioEncodingBitRate(128_000)
-        }
         setMaxDuration(durationSec * 1000 + 1_000)
         setMaxFileSize(MAX_CLIP_BYTES)
         prepare()
     }
 
-    private fun captureStill(ctx: Context, guard: CaptureGuard): ByteArray {
+    private fun capturePhotoWithCountdown(ctx: Context, guard: CaptureGuard, preview: Surface?): ByteArray {
         val cm = ctx.getSystemService(CameraManager::class.java)
         val cameraId = firstCameraId(cm)
         val map = streamMap(cm, cameraId)
@@ -309,22 +393,42 @@ object CameraModule : DeviceCommandModule {
         val result = AtomicReference<ByteArray?>(null)
         val captured = CountDownLatch(1)
         val frames = AtomicInteger(0)
+        val captureAfter = AtomicInteger(-1)
         ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2).use { reader ->
             CameraSession(cm, cameraId, guard).use { camera ->
                 reader.setOnImageAvailableListener({ r ->
                     r.acquireLatestImage()?.use { img ->
-                        if (frames.incrementAndGet() >= WARMUP_FRAMES && result.get() == null) {
+                        val count = frames.incrementAndGet()
+                        val threshold = captureAfter.get()
+                        if (threshold > 0 && count >= threshold && result.get() == null) {
                             val buf = img.planes[0].buffer
-                            result.set(ByteArray(buf.remaining()).also { buf.get(it) })
-                            captured.countDown()
+                            val bytes = ByteArray(buf.remaining()).also { buf.get(it) }
+                            if (result.compareAndSet(null, bytes)) captured.countDown()
                         }
                     }
                 }, camera.handler)
-                camera.open(reader.surface, CameraDevice.TEMPLATE_PREVIEW)
+                camera.open(listOfNotNull(reader.surface, preview), CameraDevice.TEMPLATE_PREVIEW)
+                runCountdown(guard)
+                camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
+                guard.ensureActive()
+                playSound(MediaActionSound.SHUTTER_CLICK)
+                captureAfter.set(frames.get() + 2)
                 camera.await(captured, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
             }
         }
         return result.get() ?: throw CaptureException("capture_failed", "no image captured")
+    }
+
+    private fun previewFramePayload(ctx: Context, guard: CaptureGuard): JSONObject {
+        val bitmap = NoticeActivity.capturePreviewBitmap(guard.noticeId, PREVIEW_TIMEOUT_MS)
+            ?: throw CaptureException("capture_failed", "no preview frame")
+        val raw = try {
+            ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+        guard.ensureActive()
+        return snapshotPayload(ctx, guard, raw, includeImage = true, save = false)
     }
 
     private fun firstCameraId(cm: CameraManager): String =
@@ -437,7 +541,7 @@ object CameraModule : DeviceCommandModule {
         guard.scope.ensureValid()
         val done = CountDownLatch(1)
         val shown = AtomicBoolean(false)
-        postNotice(ctx, guard.scope, title, body, NOTICE_TIMEOUT_SEC, guard.noticeId) { ok ->
+        postNotice(ctx, guard.scope, title, body, NOTICE_TIMEOUT_SEC, guard.noticeId, preview = true) { ok ->
             shown.set(ok)
             done.countDown()
         }
@@ -459,11 +563,12 @@ object CameraModule : DeviceCommandModule {
         body: String,
         timeoutSec: Int,
         noticeId: String = "",
+        preview: Boolean = false,
         onShown: ((Boolean) -> Unit)? = null,
     ) {
         Handler(Looper.getMainLooper()).post {
             if (scope.isValid()) {
-                NoticeActivity.show(ctx, title, body, timeoutSec = timeoutSec, noticeId = noticeId, onShown = onShown)
+                NoticeActivity.show(ctx, title, body, timeoutSec = timeoutSec, noticeId = noticeId, preview = preview, onShown = onShown)
             } else {
                 onShown?.invoke(false)
             }

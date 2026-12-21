@@ -2,6 +2,7 @@ package jp.nuits.echomuse.device
 
 import android.annotation.SuppressLint
 import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -44,6 +45,7 @@ internal class CameraSession(
     }
 
     private val thread = HandlerThread("echomuse-camera").apply { start() }
+    private val characteristics: CameraCharacteristics = manager.getCameraCharacteristics(cameraId)
     val handler = Handler(thread.looper)
     val ready = CountDownLatch(1)
 
@@ -58,15 +60,31 @@ internal class CameraSession(
         private set
 
     @SuppressLint("MissingPermission")
-    fun open(surface: Surface, template: Int) {
+    fun open(
+        surfaces: List<Surface>,
+        template: Int,
+        repeatingTargets: List<Surface> = surfaces,
+    ) {
         synchronized(this) { opening = true }
         try {
-            manager.openCamera(cameraId, DeviceCallback(surface, template), handler)
+            manager.openCamera(cameraId, DeviceCallback(surfaces, repeatingTargets, template), handler)
         } catch (e: Exception) {
             synchronized(this) { opening = false }
             Log.w(TAG, "Could not open camera", e)
             throw CaptureException("capture_failed", "could not open camera: ${e.javaClass.simpleName}")
         }
+    }
+
+    /** Switches the repeating request on the already open session without closing the preview. */
+    fun setRepeating(surfaces: List<Surface>, template: Int) {
+        val d: CameraDevice
+        val s: CameraCaptureSession
+        synchronized(this) {
+            d = device ?: throw CaptureException("capture_failed", "camera is not open")
+            s = session ?: throw CaptureException("capture_failed", "camera session is not ready")
+        }
+        failOnException("Camera request failed") { applyRepeating(d, s, surfaces, template) }
+        if (failed) throw CaptureException("capture_failed", "camera request failed")
     }
 
     /** Waits for [latch], aborting as soon as the capture is no longer allowed or the camera fails. */
@@ -103,9 +121,29 @@ internal class CameraSession(
         }
     }
 
-    private fun startStreaming(d: CameraDevice, surface: Surface, template: Int) {
+    private fun applyRepeating(d: CameraDevice, s: CameraCaptureSession, surfaces: List<Surface>, template: Int) {
+        val builder = d.createCaptureRequest(template).apply {
+            surfaces.forEach { addTarget(it) }
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            val stabModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            if (stabModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) == true) {
+                set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            }
+            characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
+                set(CaptureRequest.SCALER_CROP_REGION, it)
+            }
+        }
+        s.setRepeatingRequest(builder.build(), null, handler)
+    }
+
+    private fun startStreaming(
+        d: CameraDevice,
+        configuredSurfaces: List<Surface>,
+        repeatingTargets: List<Surface>,
+        template: Int,
+    ) {
         @Suppress("DEPRECATION")
-        d.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+        d.createCaptureSession(configuredSurfaces, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {
                 if (!accept { session = s }) {
                     runCatching { s.close() }
@@ -113,11 +151,7 @@ internal class CameraSession(
                     return
                 }
                 failOnException("Camera request failed") {
-                    val request = d.createCaptureRequest(template).apply {
-                        addTarget(surface)
-                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    }.build()
-                    s.setRepeatingRequest(request, null, handler)
+                    applyRepeating(d, s, repeatingTargets, template)
                     ready.countDown()
                 }
             }
@@ -146,7 +180,8 @@ internal class CameraSession(
     }
 
     private inner class DeviceCallback(
-        private val surface: Surface,
+        private val configuredSurfaces: List<Surface>,
+        private val repeatingTargets: List<Surface>,
         private val template: Int,
     ) : CameraDevice.StateCallback() {
         override fun onOpened(d: CameraDevice) {
@@ -155,7 +190,9 @@ internal class CameraSession(
                 return
             }
             openResolved()
-            failOnException("Camera session failed") { startStreaming(d, surface, template) }
+            failOnException("Camera session failed") {
+                startStreaming(d, configuredSurfaces, repeatingTargets, template)
+            }
         }
 
         override fun onDisconnected(d: CameraDevice) = discard(d)

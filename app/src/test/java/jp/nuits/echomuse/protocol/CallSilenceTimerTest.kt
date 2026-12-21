@@ -33,6 +33,16 @@ class CallSilenceTimerTest {
         }
     }
 
+    @Test fun externalHoldPausesTimeoutUntilReleased() {
+        timer.beginExternalHold()
+        assertFalse(timer.expired(false, 0))
+        assertFalse(timer.expired(false, 60_000))
+        timer.endExternalHold()
+        assertFalse(timer.expired(false, 60_001))
+        assertFalse(timer.expired(false, 74_999))
+        assertTrue(timer.expired(false, 75_001))
+    }
+
     @Test fun speechAndNewReplyCancelCountdown() {
         timer.expired(false, 0)
         timer.expired(false, 6000)

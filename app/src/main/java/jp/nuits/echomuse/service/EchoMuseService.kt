@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
@@ -179,6 +180,17 @@ object EchoMuseRuntime {
     private var avatarSyncOwnerKey: String = ""
     private var tokenRotateJob: Job? = null
     private var audioLoopJob: Job? = null
+    private val audioLoopLock = Any()
+    @Volatile
+    private var audioSuspendedForCamera = false
+    private val cameraHoldLock = Any()
+    private var activeSilenceTimer: CallSilenceTimer? = null
+    private var cameraHeldTimer: CallSilenceTimer? = null
+    private var cameraHeldCall: RealtimeVoiceCall? = null
+    @Volatile
+    private var lastCallEndedAtElapsedMs = 0L
+    @Volatile
+    private var lastCallEndReason = ""
 
     private val callLock = Any()
     private var nextCallGen: Long = 0L
@@ -786,6 +798,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             }
             var track: AndroidPcm24kTrack? = null
             var voiceLinkStop: CompletableDeferred<Unit>? = null
+            var cameraCallTimer: CallSilenceTimer? = null
             val callStartMs = SystemClock.elapsedRealtime()
             try {
                 val ownerKey = pairing.ownerKey()
@@ -964,6 +977,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         Log.i(TAG, "Silence countdown: $seconds")
                     }
                 }
+                cameraCallTimer = silenceTimer
+                synchronized(cameraHoldLock) { activeSilenceTimer = silenceTimer }
                 var activeRespId: String? = null
                 val transcriptBuilder = StringBuilder()
                 var readyReceived = false
@@ -1114,7 +1129,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             currentVideoCall = vcall
                         }
                         val reason = vcall.run(pcmSource, track!!)
-                        Log.i(TAG, "Call finished: $reason")
+                        recordCallFinished(reason)
                     } else {
                         val vcall = buildCall(session, usedPrewarmed)
                         synchronized(callLock) {
@@ -1122,7 +1137,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                             currentVoiceCall = vcall
                         }
                         val reason = vcall.run(pcmSource, track!!)
-                        Log.i(TAG, "Call finished: $reason")
+                        recordCallFinished(reason)
                     }
                 }
 
@@ -1167,6 +1182,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
                 }
             } finally {
+                val finishedTimer = cameraCallTimer
+                synchronized(cameraHoldLock) {
+                    if (finishedTimer != null && activeSilenceTimer === finishedTimer) activeSilenceTimer = null
+                    if (finishedTimer != null && cameraHeldTimer === finishedTimer) {
+                        cameraHeldTimer = null
+                        finishedTimer.endExternalHold()
+                    }
+                }
                 var endedAsActiveCall = false
                 synchronized(callLock) {
                     if (activeCallGen == callGen) {
@@ -1303,6 +1326,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
 
         if (wasActive) {
+            lastCallEndedAtElapsedMs = 0L
+            lastCallEndReason = ""
             EarconPlayer.playEndChime()
         }
 
@@ -2060,15 +2085,84 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     /** Whether a Muse voice or video call is in progress, for device command modules. */
     fun isInCall(): Boolean = isCallActive
 
+    /**
+     * Stops wake-word capture so a camera clip can own the microphone. A voice call stays open, but
+     * its microphone and Muse's voice are held so Muse neither replies to nor talks over the clip.
+     */
+    fun suspendAudioForCamera() {
+        val held = synchronized(cameraHoldLock) {
+            if (isCallActive) {
+                cameraHeldCall = currentVoiceCall?.also { it.setDeviceHold(true) }
+                activeSilenceTimer?.also {
+                    cameraHeldTimer = it
+                    it.beginExternalHold()
+                }
+            } else null
+        }
+        Log.i(TAG, "Camera audio suspend: callActive=$isCallActive silenceHeld=${held != null} loopActive=${audioLoopJob?.isActive == true}")
+        val prev = synchronized(audioLoopLock) {
+            audioSuspendedForCamera = true
+            audioLoopJob.also { audioLoopJob = null }
+        }
+        if (prev != null) {
+            runBlocking { runCatching { prev.cancelAndJoin() } }
+        }
+        _state.update { it.copy(wakeListeningActive = false) }
+    }
+
+    private fun recordCallFinished(reason: String) {
+        lastCallEndedAtElapsedMs = SystemClock.elapsedRealtime()
+        lastCallEndReason = reason
+        Log.i(TAG, "Call finished: $reason")
+    }
+
+    /**
+     * Re-enters Muse voice after a clip when the server closed the preceding call for that request.
+     * Manual hang-ups and stale calls are left alone.
+     */
+    fun autoResumeVoiceCallAfterCamera() {
+        if (isCallActive) return
+        val reason = lastCallEndReason
+        val endedAt = lastCallEndedAtElapsedMs
+        val elapsed = SystemClock.elapsedRealtime() - endedAt
+        if (reason != "remote_stop" || endedAt <= 0L || elapsed > 30_000L) return
+        lastCallEndReason = ""
+        Log.i(TAG, "Scheduling Muse voice auto-resume after camera clip (ended=${elapsed}ms ago)")
+        scope.launch {
+            val guardWait = (_state.value.postHangupGuardUntilElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            delay(maxOf(guardWait + 200L, 3_300L))
+            if (!isCallActive) {
+                Log.i(TAG, "Auto-resuming Muse voice call after camera clip")
+                startVoiceCall()
+            }
+        }
+    }
+
+    /** Resumes wake-word capture after a camera clip releases the microphone. */
+    fun resumeAudioAfterCamera() {
+        val held = synchronized(cameraHoldLock) {
+            cameraHeldCall?.setDeviceHold(false)
+            cameraHeldCall = null
+            cameraHeldTimer.also { cameraHeldTimer = null }
+        }
+        held?.endExternalHold()
+        synchronized(audioLoopLock) { audioSuspendedForCamera = false }
+        ensureAudioLoop()
+        Log.i(TAG, "Camera audio resume: callActive=$isCallActive silenceReleased=${held != null} loopActive=${audioLoopJob?.isActive == true}")
+    }
+
     private fun restartAudioLoop() {
-        val prev = audioLoopJob
-        audioLoopJob = null
+        val prev = synchronized(audioLoopLock) {
+            if (audioSuspendedForCamera) return
+            audioLoopJob.also { audioLoopJob = null }
+        }
         ensureAudioLoop(waitForPrevious = prev)
     }
 
     private fun ensureAudioLoop(waitForPrevious: Job? = null) {
-        if (audioLoopJob?.isActive == true) return
-        audioLoopJob = scope.launch {
+        synchronized(audioLoopLock) {
+            if (audioSuspendedForCamera || audioLoopJob?.isActive == true) return
+            audioLoopJob = scope.launch {
             if (waitForPrevious != null) {
                 try {
                     waitForPrevious.cancelAndJoin()
@@ -2189,6 +2283,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
                 }
             }
+        }
         }
     }
 
