@@ -10,14 +10,17 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Surface
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -43,6 +46,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.audio.AndroidPcm24kTrack
 import jp.nuits.echomuse.audio.EarconPlayer
@@ -114,6 +118,7 @@ data class EchoMuseUiState(
     val pairedUsername: String = "",
     val museName: String = "Muse",
     val linkConnected: Boolean = false,
+    val suspendedVmId: String? = null,
     val linkStatusText: String = "未ペアリング",
     val pairingWindowOpen: Boolean = false,
     val pairingRemainingSec: Int = 0,
@@ -140,6 +145,14 @@ data class EchoMuseUiState(
     val setupOverrideStep: Int? = null, // null = automatic, 1 = Token step, 2 = BLE Pairing step
     val postHangupGuardUntilElapsedMs: Long = 0L,
 ) {
+    internal fun observeVm(owner: String, vmId: String, suspended: Boolean): EchoMuseUiState {
+        if (!isPaired || pairedOwnerKey != owner || linkConnected) return this
+        // Keep the notice until the control link registers, even if the VM is already starting.
+        if (suspendedVmId == vmId) return this
+        if (!suspended) return copy(suspendedVmId = null)
+        return copy(suspendedVmId = vmId, errorSeverity = ErrorSeverity.NONE, errorMessage = "")
+    }
+
     val effectiveStage: ScreenStage
         get() = when {
             callPhase != CallPhase.IDLE -> ScreenStage.CALL
@@ -161,6 +174,7 @@ object EchoMuseRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + runtimeExceptionHandler)
     private val _state = MutableStateFlow(EchoMuseUiState())
     val state: StateFlow<EchoMuseUiState> = _state.asStateFlow()
+    internal val commandPermissions = CommandPermissions()
 
     private var appContext: Context? = null
     private var store: GadgetStateStore? = null
@@ -280,7 +294,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
 - Supports hands-free realtime voice conversations and live captions on screen.
 - Supports `device.health` to inspect uptime, memory, Wi-Fi and wake-word status.
-- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen."""
+- Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
+- Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
+- Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
+- On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
@@ -388,6 +405,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 pairedUsername = pairing?.username ?: "",
                 museName = effectiveName,
                 linkConnected = effectiveConnected,
+                suspendedVmId = if (sameOwner) prev.suspendedVmId else null,
                 avatarAssets = if (!sameOwner) {
                     effectiveCachedAvatar
                 } else if (prev.avatarAssets.ownerKey == ownerKey && prev.avatarAssets.hasAnyMedia) {
@@ -659,6 +677,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 pairedOwnerKey = "",
                 pairedUsername = "",
                 linkConnected = false,
+                suspendedVmId = null,
                 linkStatusText = "未ペアリング",
                 museName = "Muse",
                 avatarAssets = AvatarAssets(),
@@ -723,6 +742,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     fun startVoiceCall() {
+        if (_state.value.suspendedVmId != null) return
         val nowElapsed = SystemClock.elapsedRealtime()
         if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
             return
@@ -1733,6 +1753,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     museName = name,
                     linkConnected = true,
                     linkStatusText = "$name 接続済み",
+                    suspendedVmId = null,
                     avatarAssets = if (!sameOwner) {
                         diskAvatar
                     } else if (prev.avatarAssets.ownerKey == ownerKey && prev.avatarAssets.hasAnyMedia) {
@@ -1825,6 +1846,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     continue
                 }
 
+                _state.update { it.observeVm(ownerKey, vmId, chosen.suspended) }
                 val stopDef = CompletableDeferred<Unit>()
                 linkStopDeferred = stopDef
                 val noiseHost = ServerHosts.noiseHost(pairing.noiseHost)
@@ -1853,7 +1875,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         if (!st.pairingMatchesOwner(ownerKey)) {
                             JSONObject().put("ok", false).put("error", "unpaired")
                         } else {
-                            executeDeviceCommand(cmdName, params, ownerKey)
+                            dispatchDeviceCommand(cmdName, params, ownerKey)
                         }
                     },
                 )
@@ -1985,7 +2007,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             result
         }
 
-    private fun buildDeviceDescription(nodeId: String): DeviceDescription {
+    internal fun levelForPercent(percent: Int, max: Int): Int = (percent * max / 100.0).roundToInt()
+
+    internal fun buildDeviceDescription(nodeId: String): DeviceDescription {
+        fun percentCommand(description: String) = JSONObject()
+            .put("description", description)
+            .put("required", JSONObject().put("percent", JSONObject()
+                .put("type", "integer").put("description", "Absolute percentage from 0 to 100 inclusive.")))
+            .put("optional", JSONObject())
         val healthCmd = JSONObject()
             .put("description", "Report uptime, free memory, Wi-Fi state, and Hey Muse wake-word status on Echo Show 5.")
             .put("required", JSONObject())
@@ -2006,8 +2035,28 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             commands = linkedMapOf(
                 "device.health" to healthCmd,
                 "display.card" to cardCmd,
-            ) + DeviceCommands.specs(),
+                "audio.set_volume" to percentCommand("Set media volume to the nearest supported step. Zero mutes playback."),
+                "display.set_brightness" to percentCommand("Set manual system brightness. Zero means minimum, not screen off. Night dim still overrides brightness outside calls."),
+            ) + MediaControls.descriptions.mapValues { (_, description) ->
+                JSONObject().put("description", description)
+                    .put("required", JSONObject()).put("optional", JSONObject())
+            } + DeviceCommands.specs(),
         )
+    }
+
+    internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
+        if (commandPermissions.isPending(name, ownerKey, SystemClock.elapsedRealtime())) {
+            return CommandPermissions.pendingError()
+        }
+        val result = executeDeviceCommand(name, params, ownerKey)
+        if (result.optString("error") != CommandPermissions.REQUIRED) return result
+        return withContext(Dispatchers.Main.immediate) {
+            if (store?.pairingMatchesOwner(ownerKey) != true) {
+                JSONObject().put("ok", false).put("error", "unpaired")
+            } else {
+                commandPermissions.request(name, params, ownerKey, SystemClock.elapsedRealtime())
+            }
+        }
     }
 
     internal fun executeDeviceCommand(
@@ -2017,6 +2066,49 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
         return when (name) {
+            in MediaControls.descriptions -> {
+                if (ownerKey == null || store?.pairingMatchesOwner(ownerKey) != true) {
+                    return JSONObject().put("ok", false).put("error", "unpaired")
+                }
+                val ctx = appContext ?: return JSONObject().put("ok", false).put("error", "device unavailable")
+                if (!MediaControls.hasAccess(ctx)) return CommandPermissions.missingAccess()
+                MediaControls.execute(ctx, name)
+            }
+            "audio.set_volume", "display.set_brightness" -> {
+                fun errorResult(reason: String) = JSONObject().put("ok", false).put("error", reason)
+                val value = (params.opt("percent") as? Number)?.toDouble()
+                if (value == null || value !in 0.0..100.0 || value % 1.0 != 0.0) {
+                    return errorResult("percent must be an integer from 0 to 100")
+                }
+                if (ownerKey == null || store?.pairingMatchesOwner(ownerKey) != true) {
+                    return errorResult("unpaired")
+                }
+                val ctx = appContext ?: return errorResult("device unavailable")
+                val payload = JSONObject()
+                if (name == "audio.set_volume") {
+                    val audio = ctx.getSystemService(AudioManager::class.java)
+                        ?: return errorResult("audio unavailable")
+                    if (audio.isVolumeFixed) return errorResult("volume is fixed")
+                    val stream = AudioManager.STREAM_MUSIC
+                    val max = audio.getStreamMaxVolume(stream)
+                    audio.setStreamVolume(stream, levelForPercent(value.toInt(), max), 0)
+                    val actual = audio.getStreamVolume(stream)
+                    payload.put("percent", (actual * 100.0 / max).roundToInt())
+                        .put("level", actual).put("max_level", max)
+                } else {
+                    if (!Settings.System.canWrite(ctx)) {
+                        return CommandPermissions.missingAccess()
+                    }
+                    val resolver = ctx.contentResolver
+                    val level = levelForPercent(value.toInt(), 255).coerceAtLeast(1)
+                    if (!Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, level) ||
+                        !Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                    ) return errorResult("could not set manual brightness")
+                    payload.put("percent", value.toInt()).put("level", level)
+                        .put("night_dim_enabled", _state.value.nightDimEnabled)
+                }
+                JSONObject().put("ok", true).put("payload", payload)
+            }
             "device.health" -> {
                 val rt = Runtime.getRuntime()
                 val s = _state.value
@@ -2220,6 +2312,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         val shouldDetect = !callActive &&
                             !inCooldown &&
                             curState.wakeWordEnabled &&
+                            curState.suspendedVmId == null &&
                             curState.isPaired &&
                             curState.effectiveStage == ScreenStage.STANDBY &&
                             !hwMuted

@@ -2,6 +2,7 @@ package jp.nuits.echomuse.protocol
 
 import jp.nuits.echomuse.ble.dispatchDelayedBleCompletion
 import jp.nuits.echomuse.service.EchoMuseRuntime
+import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -1516,7 +1517,9 @@ class RequestGatesTest {
                 val p = SavedPairing("a", "r", "device", "u", "", "", "", 0, "", "gadget-112233", pairingId = "owner-t")
                 store.saveNewPairing(p)
                 val ownerT = store.loadPairing()!!.ownerKey()
-                EchoMuseRuntime.attachStoreForTest(store)
+                val asleep = EchoMuseUiState(isPaired = true, pairedOwnerKey = ownerT, hasSdkToken = true)
+                    .observeVm(ownerT, "vm-1", true)
+                EchoMuseRuntime.attachStoreForTest(store, asleep)
                 val stopT = CompletableDeferred<Unit>()
                 val sessT = LinkSession(
                     noiseHost = "127.0.0.1",
@@ -1532,6 +1535,8 @@ class RequestGatesTest {
                 try {
                     sessT.waitTransportReady(5_000L)
                     EchoMuseRuntime.handleControlRegistered(ownerT, "u", "vm-1", "vm-tok", "127.0.0.1", "https://api.muse.ai", sessT, "Muse")
+                    assertTrue(EchoMuseRuntime.state.value.linkConnected)
+                    assertNull(EchoMuseRuntime.state.value.suspendedVmId)
                     EchoMuseRuntime.enqueuePendingEndCall(
                         ownerT,
                         "call-timeout",
