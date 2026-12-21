@@ -59,6 +59,8 @@ object CameraModule : DeviceCommandModule {
     private const val TARGET_W = 640
     private const val TARGET_H = 480
     private const val CAPTURE_COUNTDOWN_SEC = 3
+    private const val MUSE_SPEECH_WAIT_MS = 6_000L
+    private const val MUSE_QUIET_MS = 700L
     private const val PREVIEW_TIMEOUT_MS = 1_500L
     private const val MAX_CLIP_BYTES = 20L * 1024L * 1024L
     private const val MAX_SAVED_PHOTOS = 20
@@ -82,7 +84,7 @@ object CameraModule : DeviceCommandModule {
         "camera.clip" to spec("Record one short video clip (1-10 seconds) with the Echo Show camera and microphone, only when the user explicitly asks. Works during a voice call without ending it. Saves MP4 under Movies/EchoMuse.") {
             optional("duration_sec", "integer", "clip length in seconds, 1-10 (default 5)")
             optional("include_audio", "boolean", "false to record without microphone audio (default true)")
-            timeout(25_000)
+            timeout(30_000)
         },
     )
 
@@ -114,7 +116,7 @@ object CameraModule : DeviceCommandModule {
                 )
                 "dark_room" -> Triple("部屋が暗いようです", "照明が消えている可能性があります。照明をつけて再試行してください", 4)
                 "unknown" -> Triple("画像が暗いです", "シャッターと照明を確認してください", 4)
-                else -> Triple("撮影しました", if (save) "写真をPictures/EchoMuseに保存しました" else "写真は保存していません", 3)
+                else -> if (save) Triple("写真を保存しました", "写真をPictures/EchoMuseに保存しました", 3) else Triple("撮影しました", "写真は保存していません", 3)
             }
             showCompletionNotice(ctx, guard, title, body, timeoutSec)
             payload
@@ -174,7 +176,25 @@ object CameraModule : DeviceCommandModule {
         }
     }
 
+    /**
+     * In a voice call Muse usually asks for the capture while still talking: wait until it has been
+     * quiet for a moment, at most [MUSE_SPEECH_WAIT_MS], so the countdown starts after it.
+     */
+    private fun waitForMuseToFinish(guard: CaptureGuard) {
+        if (!EchoMuseRuntime.isInVoiceCall()) return
+        val deadline = SystemClock.elapsedRealtime() + MUSE_SPEECH_WAIT_MS
+        var quietSince = SystemClock.elapsedRealtime()
+        while (true) {
+            guard.ensureActive()
+            val now = SystemClock.elapsedRealtime()
+            if (EchoMuseRuntime.isMuseSpeaking()) quietSince = now
+            if (now - quietSince >= MUSE_QUIET_MS || now >= deadline) return
+            Thread.sleep(50)
+        }
+    }
+
     private fun runCountdown(guard: CaptureGuard) {
+        waitForMuseToFinish(guard)
         try {
             for (remaining in CAPTURE_COUNTDOWN_SEC downTo 1) {
                 guard.ensureActive()
@@ -206,6 +226,7 @@ object CameraModule : DeviceCommandModule {
     ): JSONObject {
         if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
         val guard = CaptureGuard(scope, "camera-${nextNoticeId.incrementAndGet()}")
+        EchoMuseRuntime.setCaptureBusy(true)
         try {
             if (!showCaptureNotice(ctx, guard, title, body)) {
                 throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so $notCaptured")
@@ -224,6 +245,7 @@ object CameraModule : DeviceCommandModule {
             NoticeActivity.setRecording(guard.noticeId, null)
             CapturePreview.release(guard.noticeId)
             NoticeActivity.dismissNotice(guard.noticeId)
+            EchoMuseRuntime.setCaptureBusy(false)
             busy.set(false)
         }
     }
