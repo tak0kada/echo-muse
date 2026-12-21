@@ -48,6 +48,7 @@ data class MuseVmEntry(
     val vmName: String,
     val vmId: String,
     val isDefault: Boolean,
+    val suspended: Boolean = false,
 )
 
 data class WakeVmAnswer(
@@ -268,6 +269,7 @@ object MuseApi {
                             vmName = entry.optString("vm_name", ""),
                             vmId = entry.optString("vm_id", ""),
                             isDefault = entry.optBoolean("default", false),
+                            suspended = entry.optString("vm_state") == "SUSPENDED",
                         )
                     )
                 }
@@ -594,7 +596,7 @@ class LinkSession(
     private val appId: String? = null,
     private val ownerGuard: () -> Boolean = { true },
     private val onRegistered: (museName: String?) -> Unit = {},
-    private val onCommand: (name: String, params: JSONObject) -> JSONObject = { _, _ ->
+    private val onCommand: suspend (name: String, params: JSONObject) -> JSONObject = { _, _ ->
         JSONObject().put("ok", false).put("error", "unsupported command")
     },
     private val httpClient: OkHttpClient = MuseApi.httpClient,

@@ -1,7 +1,7 @@
 # Muse 向け端末コマンド
 
 Muse は、端末が `link.register` の `commands_v2` で登録したコマンドを `link.invoke` で呼び出す。
-本家のコマンドは `device.health` と `display.card` だけで、アラームの設定、照明の操作、端末の状態の読み取りはできない。
+本家のコマンド（`device.health`、`display.card`、音量・明るさ・メディア操作。一覧は [muse-protocol-scope.md](muse-protocol-scope.md)）では、アラームの設定、撮影、端末の状態の読み取りはできない。
 この文書では、追加したコマンドの構成、Echo Show 5 での設定手順、レビュー時の確認項目を説明する。
 
 ## 設計
@@ -24,13 +24,12 @@ Muse は、端末が `link.register` の `commands_v2` で登録したコマン�
 | `timer.start` | `seconds` 秒のカウントダウン | 1〜86400秒 |
 | `timer.list` / `timer.cancel` | 残り秒数つきの一覧、取り消し | |
 | `display.message` | タイトルと本文を全画面で表示 | タイトル40文字、本文400文字、3〜600秒 |
-| `screen.brightness` | 明るさの読み取り、`percent` による設定 | 約1%が下限。`WRITE_SETTINGS` が必要 |
-| `audio.volume` | メディア音量とアラーム音量の読み取り、`percent` による設定 | |
 | `device.status` | マイクのミュート、通話、画面、音量、周囲の照度の読み取り | 読み取り専用。Muse からミュートは解除できない |
 | `camera.snapshot` | 640x480 以下の JPEG 1枚と平均輝度。既定で `Pictures/EchoMuse` に保存し、`save=false` で保存を省略 | 先にライブプレビュー付きの画面で通知し、3秒のカウントダウン後に撮影する。表示できなければ撮影しない。通知は撮影終了まで維持し、閉じられたら `notice_closed` で中止。シャッター音あり、連写なし。撮影後にも完了通知を出す。画像が暗い場合は照度センサーも読み、`dark_reason` を `shutter_closed`（室内が明るい）、`dark_room`（室内も暗い）、`unknown`（照度取得不可）のいずれかで返す。`likely_shutter_closed` は `shutter_closed` と `unknown` のとき true |
 | `camera.clip` | 1〜10秒（既定5秒）の MP4 動画を `Movies/EchoMuse` に保存。録画直前のプレビュー画像を `thumbnail_jpeg_base64` で返す。音声は既定で含み、`include_audio=false` で無音にできる | 先にライブプレビュー付きの画面で通知し、プレビュー表示のまま3秒のカウントダウン後に録画する。表示できなければ録画しない。通知は録画終了まで維持し、閉じられたら中止。録画中は右上に赤い丸と `REC 残りN秒` を表示し、開始・停止音あり。プレビューと録画は同じ画角（フルクロップ・手ぶれ補正OFF）で切り替える。録画前にフレームと照度で確認し、`shutter_closed` なら録画せず中止。音声ありはハードウェアミュートで `mic_muted`、ビデオ通話中は Muse の音声を保留できないため `busy`。プレビューを表示できなければ `indicator_unavailable` で撮影しない。音声通話中はそのまま録画し、通話は切らない（通話との関係は「撮影の流れ」を参照）。録画中のペアリング解除で停止し、ファイルを残さない。最大10秒、20MB |
 | `app.list` / `app.launch` | アプリ名またはパッケージ名でアプリを起動 | ランチャーに表示されるアプリの通常起動のみ |
-| `media.control` | 再生、一時停止、再生と一時停止の切り替え、次、前、停止のメディアキー | |
+
+音量、画面の明るさ、メディア操作は本家の `audio.set_volume`、`display.set_brightness`、`media.*` を使い、fork では実装しない（[muse-protocol-scope.md](muse-protocol-scope.md)）。
 
 SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部ハブ経由の汎用コマンドとして別途追加を検討する。
 
@@ -52,20 +51,14 @@ SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部
    adb shell appops set jp.nuits.echomuse SYSTEM_ALERT_WINDOW allow
    ```
 
-3. 画面の明るさの変更を許可する。
-
-   ```sh
-   adb shell appops set jp.nuits.echomuse WRITE_SETTINGS allow
-   ```
-
-4. `camera.snapshot` / `camera.clip` を使う場合は、カメラを許可する。`camera.clip` の音声あり録画にはマイク権限（`RECORD_AUDIO`）も必要。
+3. `camera.snapshot` / `camera.clip` を使う場合は、カメラを許可する。`camera.clip` の音声あり録画にはマイク権限（`RECORD_AUDIO`）も必要。
 
    ```sh
    adb shell pm grant jp.nuits.echomuse android.permission.CAMERA
    adb shell pm grant jp.nuits.echomuse android.permission.RECORD_AUDIO
    ```
 
-5. この LineageOS では、物理シャッターを開けると Android のシステムカメラが自動起動する。Echo Muse からカメラを使う場合は、必要に応じてシステムカメラを無効化する（戻すときは `pm enable`）。
+4. この LineageOS では、物理シャッターを開けると Android のシステムカメラが自動起動する。Echo Muse からカメラを使う場合は、必要に応じてシステムカメラを無効化する（戻すときは `pm enable`）。
 
    ```sh
    adb shell pm disable-user --user 0 com.android.camera2
@@ -73,7 +66,7 @@ SwitchBot と Nature Remo は直接実装せず、Home Assistant または外部
    adb shell pm enable com.android.camera2
    ```
 
-6. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
+5. アプリを再起動する。次の `link.register` で、新しいコマンド一覧が Muse に届く。`adb shell am force-stop jp.nuits.echomuse` を実行してから起動し直す。
 
 SwitchBot や Nature Remo は直接実装せず、Home Assistant または外部ハブ経由の設定を後続 PR で定義する。
 

@@ -5,6 +5,8 @@ import jp.nuits.echomuse.R
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -21,8 +23,10 @@ import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -55,13 +59,16 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.protocol.AvatarAssets
 import jp.nuits.echomuse.protocol.GadgetStateStore
 import jp.nuits.echomuse.service.CallPhase
+import jp.nuits.echomuse.service.CommandPermissions
 import jp.nuits.echomuse.service.EchoMuseRuntime
 import jp.nuits.echomuse.service.EchoMuseService
 import jp.nuits.echomuse.service.EchoMuseUiState
 import jp.nuits.echomuse.service.ErrorSeverity
+import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.wakeword.WakeSensitivity
 import java.time.LocalDateTime
@@ -243,11 +250,13 @@ class MainActivity : Activity() {
     private var clockJob: Job? = null
 
     private lateinit var rootFrame: FrameLayout
+    private var commandBanner: TextView? = null
     private lateinit var perimeterView: PerimeterFrameView
     private lateinit var dimScrimView: View
 
     // Mode containers
     private lateinit var standbyContainer: FrameLayout
+    private lateinit var suspendedPanel: FrameLayout
     private lateinit var callContainer: FrameLayout
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
@@ -362,6 +371,59 @@ class MainActivity : Activity() {
         renderState(EchoMuseRuntime.state.value)
         applyImmersiveFullscreen()
         EchoMuseRuntime.refreshPermissions()
+        val permissions = EchoMuseRuntime.commandPermissions
+        permissions.openSettings = ::openCommandSettings
+        val command = permissions.takeOnReturn() ?: return
+        uiScope.launch {
+            val message = withContext(Dispatchers.IO) {
+                command.retry(SystemClock.elapsedRealtime()) { name, params, owner ->
+                    EchoMuseRuntime.executeDeviceCommand(name, params, owner)
+                }
+            }
+            showCommandResult(message)
+        }
+    }
+
+    private fun openCommandSettings(command: CommandPermissions.Pending): Boolean {
+        val intent = if (command.brightness) {
+            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))
+        } else {
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                ComponentName(this, MediaAccessService::class.java).flattenToString(),
+            )
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    private fun showCommandResult(message: String) {
+        commandBanner?.let { rootFrame.removeView(it) }
+        val banner = label(message, 23, true).apply {
+            setTextColor(ink)
+            background = roundedBg(mint, 25f)
+            setPadding(24, 12, 24, 12)
+            maxWidth = 864
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        commandBanner = banner
+        val layout = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        layout.bottomMargin = 32
+        rootFrame.addView(banner, layout)
+        banner.postDelayed({
+            if (commandBanner === banner) {
+                rootFrame.removeView(banner)
+                commandBanner = null
+            }
+        }, 5_000L)
     }
 
     override fun onAttachedToWindow() {
@@ -402,6 +464,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
         super.onPause()
         walk.stop()
@@ -456,6 +519,7 @@ class MainActivity : Activity() {
         standbyContainer = buildStandbyLayout()
         callContainer = buildCallLayout()
         setupContainer = buildSetupLayout()
+        suspendedPanel = buildSuspendedLayout()
         settingsOverlay = buildSettingsOverlay()
 
         perimeterView = PerimeterFrameView(this)
@@ -468,6 +532,7 @@ class MainActivity : Activity() {
         rootFrame.addView(standbyContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -516,6 +581,24 @@ class MainActivity : Activity() {
             walk.touch(false)
         }
         return handled
+    }
+
+    private fun buildSuspendedLayout() = FrameLayout(this).apply {
+        visibility = View.GONE
+        addView(ImageView(context).apply {
+            setImageResource(R.drawable.lake)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }, MATCH_PARENT, MATCH_PARENT)
+        addView(View(context).apply { setBackgroundColor(0xB509152D.toInt()) }, MATCH_PARENT, MATCH_PARENT)
+        place(label("Echo Muse", 24, true).apply { icon(R.drawable.ic_wave, 34, mint) }, 36, 24, 180, 54)
+        place(roundButton(R.drawable.ic_gear, "設定") {
+            renderSettings(EchoMuseRuntime.state.value)
+            settingsOverlay.visibility = View.VISIBLE
+        }, 866, 24, 54, 54)
+        place(label("Muse は休止中です", 46, true), 0, 91, 960, 66)
+        place(label("スマートフォンか PC で公式サイトを開いてください", 30), 0, 170, 960, 54)
+        place(label("muse.ai", 88, true).apply { setTextColor(mint) }, 0, 230, 960, 114)
+        place(label("同じアカウントでログインしてください。復帰後、自動で再接続します", 24), 0, 383, 960, 48)
     }
 
     private fun buildStandbyLayout() = FrameLayout(this).apply {
@@ -923,17 +1006,19 @@ class MainActivity : Activity() {
         perimeterView.setSignal(sig, applyLowBrightness)
         perimeterView.setCountdown(if (sig == PerimeterFrameView.SignalMode.LISTENING) st.hangupSeconds else 0)
 
-        standbyContainer.visibility = if (stage == ScreenStage.STANDBY) View.VISIBLE else View.GONE
+        val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
+        suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
+        standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
-        if (stage != ScreenStage.STANDBY) walk.stop()
+        if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
         // The live H.264 decoder and local avatar clips share the hardware decoder.
         if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled)) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
 
         when (stage) {
-            ScreenStage.STANDBY -> renderStandby(st)
+            ScreenStage.STANDBY -> if (!showSuspended) renderStandby(st) else releaseClip()
             ScreenStage.CALL -> renderCall(st)
             ScreenStage.SETUP -> renderSetup(st)
         }
