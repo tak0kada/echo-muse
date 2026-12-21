@@ -253,8 +253,6 @@ internal class RealtimeVoiceCall(
         const val CATCH_UP_RATE = 3.0
         const val MAX_AUDIO_BYTES = SAMPLE_RATE * 2 * 4
         const val MAX_PLAYBACK_BYTES = SAMPLE_RATE * 2 * 5
-        const val MAX_HELD_PLAYBACK_BYTES = SAMPLE_RATE * 2 * 30
-        const val MAX_DEVICE_HOLD_DRAIN_MS = 45_000L
         const val SETTLE_MS = 250L
 
         private val ISO_MS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
@@ -315,9 +313,8 @@ internal class RealtimeVoiceCall(
     @Volatile
     private var heldByDevice = false
 
-    // Pauses only the silence timeout while a device capture is on screen.
-    @Volatile
-    private var deviceBusy = false
+    // Guarded by lock: replies whose voice a device hold skips, so none resumes mid-sentence.
+    private val deviceSkippedResponses = LinkedHashSet<String>()
 
     @Volatile
     private var micEpoch = 0
@@ -350,21 +347,33 @@ internal class RealtimeVoiceCall(
     private class InputGatedException : Exception()
 
     /**
-     * While held, the microphone is not sent and Muse's voice is queued instead of played, so a
-     * camera clip neither prompts replies nor records them. The queued voice plays from its start
-     * once the hold ends, so a reply is neither lost nor resumed mid-sentence. The silence timeout
-     * is paused too; the call itself stays open.
+     * While held, the microphone is not sent and Muse's voice is skipped, so a capture neither
+     * prompts replies nor records them. A reply that is open or starts during the hold is skipped to
+     * its end; its text is still shown. The silence timeout is paused; the call itself stays open.
      */
     fun setDeviceHold(held: Boolean) {
         if (heldByDevice == held) return
         micEpoch += 1
+        if (held) synchronized(lock) { replyGate.openResponse?.let { skipResponseLocked(it) } }
         heldByDevice = held
-        if (held) runCatching { sinkRef.flushPcm() }
+        if (held) flushAllPlayback()
     }
 
-    /** Pauses the silence timeout while a device capture is in progress, without holding the call. */
-    fun setDeviceBusy(busy: Boolean) {
-        deviceBusy = busy
+    /** Guarded by lock. */
+    private fun skipResponseLocked(responseId: String) {
+        deviceSkippedResponses.add(responseId)
+        if (deviceSkippedResponses.size > ReplyGate.MAX_IDS) {
+            deviceSkippedResponses.remove(deviceSkippedResponses.first())
+        }
+    }
+
+    /**
+     * Whether Muse is still speaking: its voice is queued or playing, or the reply that carries it is
+     * still open. The open reply covers gaps where streamed audio arrives late.
+     */
+    fun isPlayingVoice(): Boolean {
+        if (!::sinkRef.isInitialized) return false
+        return isSpeakingOrResponseOpen()
     }
 
     fun requestHangup(reason: String = "user_hangup") {
@@ -646,6 +655,11 @@ internal class RealtimeVoiceCall(
         if (pcm != null && pcm.isNotEmpty()) {
             val allZero = pcm.all { it == 0.toByte() }
             synchronized(lock) {
+                val responseId = ReplyGate.identifier(event.opt("response_id"))
+                if (responseId != null && (heldByDevice || responseId in deviceSkippedResponses)) {
+                    if (heldByDevice) skipResponseLocked(responseId)
+                    return
+                }
                 if (allZero && playbackBytes == 0 && waitingBytes == 0) {
                     if (ready.isCompleted) {
                         replyGate.audioVerdict(event)
@@ -689,9 +703,7 @@ internal class RealtimeVoiceCall(
     }
 
     private fun queuePcmLocked(pcm: ByteArray) {
-        // A device hold queues Muse's voice; let that backlog grow and drain without cutting a reply.
-        val limit = if (heldByDevice || playbackBytes > MAX_PLAYBACK_BYTES) MAX_HELD_PLAYBACK_BYTES else MAX_PLAYBACK_BYTES
-        if (playbackBytes + pcm.size > limit) return
+        if (playbackBytes + pcm.size > MAX_PLAYBACK_BYTES) return
         var offset = 0
         while (offset < pcm.size) {
             val end = minOf(offset + FRAME_BYTES, pcm.size)
@@ -739,16 +751,9 @@ internal class RealtimeVoiceCall(
         }
     }
 
-    /**
-     * Lets queued voice finish after the call ends remotely. A device hold does not use up the
-     * 5.2 s allowance: the wait resumes when the hold ends, extended by the voice queued meanwhile.
-     */
     private suspend fun drainPlayback() {
         remoteEnded = true
-        val holdLimit = System.currentTimeMillis() + MAX_DEVICE_HOLD_DRAIN_MS
-        while (heldByDevice && System.currentTimeMillis() < holdLimit) delay(FRAME_MS)
-        val queuedMs = synchronized(lock) { playbackBytes } * 1000L / (SAMPLE_RATE * 2)
-        val deadline = System.currentTimeMillis() + queuedMs + 5200L
+        val deadline = System.currentTimeMillis() + 5200L
         while (System.currentTimeMillis() < deadline) {
             val hasWork = synchronized(lock) { playbackQueue.isNotEmpty() } ||
                 sinkRef.queuedBytes > 0 ||
@@ -756,13 +761,6 @@ internal class RealtimeVoiceCall(
             if (!hasWork) break
             delay(FRAME_MS)
         }
-    }
-
-    /** Whether Muse's voice is queued or still coming out of the speaker. */
-    fun isPlayingVoice(): Boolean {
-        if (!::sinkRef.isInitialized) return false
-        val queued = synchronized(lock) { audibleFrames > 0 }
-        return queued || sinkRef.queuedBytes > 0 || System.currentTimeMillis() < playingUntilMs
     }
 
     private fun isSpeakingOrResponseOpen(): Boolean {
@@ -849,7 +847,7 @@ internal class RealtimeVoiceCall(
                 delay(10L)
                 continue
             }
-            if (heldByDevice || sinkRef.queuedBytes + next.pcm.size > sinkRef.queueCapacityBytes) {
+            if (sinkRef.queuedBytes + next.pcm.size > sinkRef.queueCapacityBytes) {
                 delay(10L)
                 continue
             }
@@ -858,6 +856,7 @@ internal class RealtimeVoiceCall(
                 playbackBytes -= removed.pcm.size
                 if (removed.audible) audibleFrames -= 1
             }
+            if (heldByDevice) continue
             val pendingBytes = sinkRef.writePcm(next.pcm)
             val now = System.currentTimeMillis()
             val heldMs = (pendingBytes * 1000L) / (SAMPLE_RATE * 2)
@@ -883,7 +882,7 @@ internal class RealtimeVoiceCall(
                 return
             }
             val thinking = synchronized(lock) { working || activeTurns.isNotEmpty() }
-            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || heldByDevice || deviceBusy || isSpeakingOrResponseOpen())) {
+            if (ready.isCompleted && silenceTimer.expired(thinking || heldByServer || heldByDevice || isSpeakingOrResponseOpen())) {
                 stopRequested.complete("idle_timeout")
                 return
             }

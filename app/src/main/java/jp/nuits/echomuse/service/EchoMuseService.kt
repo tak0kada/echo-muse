@@ -181,8 +181,11 @@ object EchoMuseRuntime {
     private var tokenRotateJob: Job? = null
     private var audioLoopJob: Job? = null
     private val audioLoopLock = Any()
-    // Guarded by audioLoopLock: how many captures currently own the microphone, and the call they hold.
+    // Guarded by audioLoopLock: how many captures currently own the microphone.
     private var audioCaptureHolds = 0
+    // Guarded by captureHoldLock: open capture holds and the voice call they hold.
+    private val captureHoldLock = Any()
+    private var captureHolds = 0
     private var captureHeldCall: RealtimeVoiceCall? = null
 
     private val callLock = Any()
@@ -225,6 +228,8 @@ object EchoMuseRuntime {
     private const val VM_CACHE_MAX_AGE_MS = 25 * 60_000L
     private const val PREWARM_MAX_AGE_MS = 25 * 60_000L
     private const val POST_HANGUP_GUARD_MS = 1_000L
+    private const val CAPTURE_SPEECH_WAIT_MS = 6_000L
+    private const val CAPTURE_QUIET_MS = 700L
     private const val WAKE_CHIME_MUTE_MS = 340L
     private const val READY_CHIME_MUTE_MS = 190L
     private const val PENDING_END_CALL_TTL_MS = 10 * 60_000L
@@ -2062,33 +2067,57 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     /** Public view of the hardware mic-mute state for device command modules. */
     fun isHardwareMicMuted(): Boolean = _state.value.hardwareMicMuted
 
-    /** Whether a Muse voice call is in progress, for device command modules. */
-    fun isInVoiceCall(): Boolean = isCallActive && currentVoiceCall != null
-
-    /** Keeps a voice call from timing out while a capture is on screen. */
-    fun setCaptureBusy(busy: Boolean) {
-        currentVoiceCall?.setDeviceBusy(busy)
-    }
-
-    /** Whether Muse's voice is still playing in the current voice call. */
-    fun isMuseSpeaking(): Boolean = isCallActive && currentVoiceCall?.isPlayingVoice() == true
-
     /** Whether a Muse video call is in progress. Its audio cannot be held during a capture. */
     fun isInVideoCall(): Boolean = isCallActive && currentVideoCall != null
 
     /**
-     * Gives the microphone to a device capture such as a camera clip: stops wake-word capture and,
-     * during a voice call, holds the call's microphone, Muse's voice and its silence timeout. The call
-     * stays open. Calls nest; every call must be paired with [resumeAudioAfterCapture].
+     * Quiets the current voice call for a device capture. Waits until Muse has paused for
+     * [CAPTURE_QUIET_MS] (at most [CAPTURE_SPEECH_WAIT_MS]), then holds the call: the microphone is
+     * not sent, Muse's voice is skipped while its text still shows, and the call does not time out.
+     * Returns null outside a voice call; otherwise close the result to resume the call. Holds nest.
+     */
+    fun holdCallForCapture(ensureActive: () -> Unit): AutoCloseable? {
+        val call = (if (isCallActive) currentVoiceCall else null) ?: return null
+        val deadline = SystemClock.elapsedRealtime() + CAPTURE_SPEECH_WAIT_MS
+        var quietSince = SystemClock.elapsedRealtime()
+        while (true) {
+            ensureActive()
+            val now = SystemClock.elapsedRealtime()
+            if (call.isPlayingVoice()) quietSince = now
+            if (now - quietSince >= CAPTURE_QUIET_MS || now >= deadline) break
+            Thread.sleep(50)
+        }
+        synchronized(captureHoldLock) {
+            captureHolds += 1
+            if (captureHolds == 1) {
+                captureHeldCall = call
+                call.setDeviceHold(true)
+            }
+        }
+        Log.i(TAG, "Capture call hold: on")
+        val released = AtomicBoolean(false)
+        return AutoCloseable {
+            if (!released.compareAndSet(false, true)) return@AutoCloseable
+            val held = synchronized(captureHoldLock) {
+                captureHolds -= 1
+                if (captureHolds > 0) null else captureHeldCall.also { captureHeldCall = null }
+            }
+            held?.setDeviceHold(false)
+            Log.i(TAG, "Capture call hold: off")
+        }
+    }
+
+    /**
+     * Gives the microphone to a device capture such as a camera clip by stopping wake-word capture,
+     * which also feeds a voice call. Calls nest; every call must be paired with [resumeAudioAfterCapture].
      */
     fun suspendAudioForCapture() {
-        val (held, prev) = synchronized(audioLoopLock) {
+        val prev = synchronized(audioLoopLock) {
             audioCaptureHolds += 1
             if (audioCaptureHolds > 1) return
-            captureHeldCall = if (isCallActive) currentVoiceCall?.also { it.setDeviceHold(true) } else null
-            captureHeldCall to audioLoopJob.also { audioLoopJob = null }
+            audioLoopJob.also { audioLoopJob = null }
         }
-        Log.i(TAG, "Capture audio suspend: callActive=$isCallActive callHeld=${held != null} loopActive=${prev?.isActive == true}")
+        Log.i(TAG, "Capture audio suspend: callActive=$isCallActive loopActive=${prev?.isActive == true}")
         if (prev != null) {
             runBlocking { runCatching { prev.cancelAndJoin() } }
         }
@@ -2097,15 +2126,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     /** Undoes [suspendAudioForCapture] once the last capture has released the microphone. */
     fun resumeAudioAfterCapture() {
-        val held = synchronized(audioLoopLock) {
+        synchronized(audioLoopLock) {
             if (audioCaptureHolds == 0) return
             audioCaptureHolds -= 1
             if (audioCaptureHolds > 0) return
-            captureHeldCall.also { captureHeldCall = null }
         }
-        held?.setDeviceHold(false)
         ensureAudioLoop()
-        Log.i(TAG, "Capture audio resume: callActive=$isCallActive callReleased=${held != null} loopActive=${audioLoopJob?.isActive == true}")
+        Log.i(TAG, "Capture audio resume: callActive=$isCallActive loopActive=${audioLoopJob?.isActive == true}")
     }
 
     private fun restartAudioLoop() {

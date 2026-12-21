@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.math.abs
 
 /**
@@ -59,8 +60,6 @@ object CameraModule : DeviceCommandModule {
     private const val TARGET_W = 640
     private const val TARGET_H = 480
     private const val CAPTURE_COUNTDOWN_SEC = 3
-    private const val MUSE_SPEECH_WAIT_MS = 6_000L
-    private const val MUSE_QUIET_MS = 700L
     private const val PREVIEW_TIMEOUT_MS = 1_500L
     private const val MAX_CLIP_BYTES = 20L * 1024L * 1024L
     private const val MAX_SAVED_PHOTOS = 20
@@ -108,18 +107,17 @@ object CameraModule : DeviceCommandModule {
             val jpeg = capturePhotoWithCountdown(ctx, guard, preview)
             guard.ensureActive()
             val payload = snapshotPayload(ctx, guard, jpeg, includeImage, save)
-            val (title, body, timeoutSec) = when (payload.optString("dark_reason", "")) {
-                "shutter_closed" -> Triple(
+            val completion = when (payload.optString("dark_reason", "")) {
+                "shutter_closed" -> Completion(
                     "シャッターが閉じている可能性があります",
                     "室内は明るいのに画像が暗いです。シャッターを確認してください",
                     4,
                 )
-                "dark_room" -> Triple("部屋が暗いようです", "照明が消えている可能性があります。照明をつけて再試行してください", 4)
-                "unknown" -> Triple("画像が暗いです", "シャッターと照明を確認してください", 4)
-                else -> if (save) Triple("写真を保存しました", "写真をPictures/EchoMuseに保存しました", 3) else Triple("撮影しました", "写真は保存していません", 3)
+                "dark_room" -> Completion("部屋が暗いようです", "照明が消えている可能性があります。照明をつけて再試行してください", 4)
+                "unknown" -> Completion("画像が暗いです", "シャッターと照明を確認してください", 4)
+                else -> if (save) Completion("写真を保存しました", "写真をPictures/EchoMuseに保存しました", 3) else Completion("撮影しました", "写真は保存していません", 3)
             }
-            showCompletionNotice(ctx, guard, title, body, timeoutSec)
-            payload
+            payload to completion
         }
     }
 
@@ -156,19 +154,13 @@ object CameraModule : DeviceCommandModule {
                     MAX_SAVED_VIDEOS,
                 ) { out -> temp.inputStream().use { it.copyTo(out) } }
                     ?: throw CaptureException("storage_failed", "could not save the video to Movies/EchoMuse")
-                showCompletionNotice(
-                    ctx,
-                    guard,
-                    "動画を保存しました",
-                    "${durationSec}秒の動画をMovies/EchoMuseに保存しました",
-                    timeoutSec = 3,
-                )
                 payload
                     .put("include_audio", includeAudio)
                     .put("mime", "video/mp4")
                     .put("file_size", temp.length())
                     .put("saved_uri", saved.uri)
                     .put("saved_path", saved.path)
+                payload to Completion("動画を保存しました", "${durationSec}秒の動画をMovies/EchoMuseに保存しました", 3)
             } finally {
                 NoticeActivity.setRecording(guard.noticeId, null)
                 temp.delete()
@@ -176,25 +168,7 @@ object CameraModule : DeviceCommandModule {
         }
     }
 
-    /**
-     * In a voice call Muse usually asks for the capture while still talking: wait until it has been
-     * quiet for a moment, at most [MUSE_SPEECH_WAIT_MS], so the countdown starts after it.
-     */
-    private fun waitForMuseToFinish(guard: CaptureGuard) {
-        if (!EchoMuseRuntime.isInVoiceCall()) return
-        val deadline = SystemClock.elapsedRealtime() + MUSE_SPEECH_WAIT_MS
-        var quietSince = SystemClock.elapsedRealtime()
-        while (true) {
-            guard.ensureActive()
-            val now = SystemClock.elapsedRealtime()
-            if (EchoMuseRuntime.isMuseSpeaking()) quietSince = now
-            if (now - quietSince >= MUSE_QUIET_MS || now >= deadline) return
-            Thread.sleep(50)
-        }
-    }
-
     private fun runCountdown(guard: CaptureGuard) {
-        waitForMuseToFinish(guard)
         try {
             for (remaining in CAPTURE_COUNTDOWN_SEC downTo 1) {
                 guard.ensureActive()
@@ -212,9 +186,15 @@ object CameraModule : DeviceCommandModule {
         }
     }
 
+    /** The notice shown once a capture has finished. */
+    private class Completion(val title: String, val body: String, val timeoutSec: Int)
+
     /**
      * Runs [block] as the only capture, behind a visible notice. [block] must release the camera
      * and recorder before it returns, because the notice is closed right after it.
+     *
+     * In a voice call Muse finishes speaking first and stays quiet from the capture screen until the
+     * completion notice closes; its comment on the result then plays on the Muse screen.
      */
     private fun withCapture(
         ctx: Context,
@@ -222,12 +202,13 @@ object CameraModule : DeviceCommandModule {
         title: String,
         body: String,
         notCaptured: String,
-        block: (CaptureGuard, Surface) -> JSONObject,
+        block: (CaptureGuard, Surface) -> Pair<JSONObject, Completion>,
     ): JSONObject {
         if (!busy.compareAndSet(false, true)) return DeviceResult.error("busy", "another capture is in progress")
         val guard = CaptureGuard(scope, "camera-${nextNoticeId.incrementAndGet()}")
-        EchoMuseRuntime.setCaptureBusy(true)
+        var callHold: AutoCloseable? = null
         try {
+            callHold = EchoMuseRuntime.holdCallForCapture { scope.ensureValid() }
             if (!showCaptureNotice(ctx, guard, title, body)) {
                 throw CaptureException("indicator_unavailable", "the on-screen notice could not be shown, so $notCaptured")
             }
@@ -237,7 +218,13 @@ object CameraModule : DeviceCommandModule {
             if (preview == null) {
                 throw CaptureException("indicator_unavailable", "the camera preview could not be shown, so $notCaptured")
             }
-            return DeviceResult.ok(block(guard, preview))
+            val (payload, completion) = block(guard, preview)
+            val noticeId = "${guard.noticeId}-done"
+            NoticeActivity.dismissNotice(guard.noticeId)
+            postNotice(ctx, scope, completion.title, completion.body, completion.timeoutSec, noticeId)
+            callHold?.let { releaseAfterNotice(it, noticeId, completion.timeoutSec) }
+            callHold = null
+            return DeviceResult.ok(payload)
         } catch (e: CaptureException) {
             return DeviceResult.error(e.code, e.message ?: "")
         } finally {
@@ -245,8 +232,24 @@ object CameraModule : DeviceCommandModule {
             NoticeActivity.setRecording(guard.noticeId, null)
             CapturePreview.release(guard.noticeId)
             NoticeActivity.dismissNotice(guard.noticeId)
-            EchoMuseRuntime.setCaptureBusy(false)
+            callHold?.close()
             busy.set(false)
+        }
+    }
+
+    /** Resumes the voice call once the completion notice [noticeId] has closed. */
+    private fun releaseAfterNotice(callHold: AutoCloseable, noticeId: String, timeoutSec: Int) {
+        thread(name = "echomuse-capture-release", isDaemon = true) {
+            val start = SystemClock.elapsedRealtime()
+            val deadline = start + timeoutSec * 1000L + 1_000L
+            // The notice takes a moment to appear; stop waiting for it after 2 s.
+            while (!NoticeActivity.isNoticeVisible(noticeId) && SystemClock.elapsedRealtime() < start + 2_000L) {
+                Thread.sleep(50)
+            }
+            while (NoticeActivity.isNoticeVisible(noticeId) && SystemClock.elapsedRealtime() < deadline) {
+                Thread.sleep(50)
+            }
+            callHold.close()
         }
     }
 
@@ -294,7 +297,6 @@ object CameraModule : DeviceCommandModule {
                 }
                 val thumbnail = preflight.optString("jpeg_base64", "")
                 if (includeAudio) {
-                    // Only now, so Muse can finish speaking during the countdown.
                     EchoMuseRuntime.suspendAudioForCapture()
                     audioSuspended = true
                     audio = openClipAudio()
@@ -559,10 +561,6 @@ object CameraModule : DeviceCommandModule {
     }
 
     /** Replaces the capture notice, so call it only after the camera and recorder are released. */
-    private fun showCompletionNotice(ctx: Context, guard: CaptureGuard, title: String, body: String, timeoutSec: Int) {
-        NoticeActivity.dismissNotice(guard.noticeId)
-        postNotice(ctx, guard.scope, title, body, timeoutSec)
-    }
 
     private fun postNotice(
         ctx: Context,
