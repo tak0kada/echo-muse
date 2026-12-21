@@ -1,6 +1,6 @@
 ---
 name: fork-device-commands
-description: 【fork 独自】tak0kada/echo-muse で追加した Muse 向け端末コマンド（アラーム、画面、音量、カメラ、アプリ操作）を追加・変更する。
+description: 【fork 独自】tak0kada/echo-muse で追加した Muse 向け端末コマンド（アラーム、画面表示、状態、カメラ、アプリ操作。音量・明るさ・メディア操作は本家のコマンドを使う）を追加・変更する。
 ---
 
 # fork 独自の端末コマンドの追加と変更
