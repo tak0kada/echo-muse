@@ -36,7 +36,12 @@ internal fun nearestCaptureSize(sizes: Array<Size>?): Size =
         ?: Size(CAPTURE_TARGET_W, CAPTURE_TARGET_H)
 
 /** A capture failure reported to Muse as `code: message`. */
-internal class CaptureException(val code: String, message: String) : Exception(message)
+/** Ends a capture with an error for Muse and, when [notice] is set, a notice telling the user why. */
+internal class CaptureException(
+    val code: String,
+    message: String,
+    val notice: CaptureFlow.Completion? = null,
+) : Exception(message)
 
 /** A capture may only run while its owner is still paired and its on-screen notice is visible. */
 internal class CaptureGuard(val scope: CommandScope, val noticeId: String) {

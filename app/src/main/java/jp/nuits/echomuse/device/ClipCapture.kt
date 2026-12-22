@@ -60,10 +60,7 @@ internal object ClipCapture {
                 CaptureFlow.runCountdown(guard)
                 camera.await(camera.ready, SystemClock.elapsedRealtime() + CAMERA_TIMEOUT_MS)
                 guard.ensureActive()
-                val preflight = PhotoCapture.previewPayload(ctx, guard)
-                if (preflight.optString("dark_reason", "") == "shutter_closed") {
-                    throw CaptureException("shutter_closed", "the camera shutter appears to be closed")
-                }
+                val preflight = PhotoCapture.preflight(ctx, guard, "no video was recorded")
                 val thumbnail = preflight.optString("jpeg_base64", "")
                 if (includeAudio) {
                     // The wake-word loop also reads the microphone; hand it to the clip.

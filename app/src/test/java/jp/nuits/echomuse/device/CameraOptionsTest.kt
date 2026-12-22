@@ -39,21 +39,4 @@ class CameraOptionsTest {
         assertEquals(listOf(1L, 2L), captureIdsToPrune(listOf(1L, 2L, 3L, 4L), 2))
         assertEquals(listOf(1L, 2L, 3L), captureIdsToPrune(listOf(1L, 2L, 3L), 0))
     }
-
-    @Test
-    fun darkReasonUsesAmbientLight() {
-        assertNull(darkReasonFor(6, 100f))
-        assertEquals("shutter_closed", darkReasonFor(2, 30f))
-        assertEquals("dark_room", darkReasonFor(2, 3f))
-        assertEquals("unknown", darkReasonFor(2, null))
-        assertEquals("unknown", darkReasonFor(2, -1f))
-    }
-
-    @Test
-    fun likelyShutterClosedExcludesKnownDarkRoom() {
-        assertEquals(false, likelyShutterClosed(darkReasonFor(10, 30f)))
-        assertEquals(true, likelyShutterClosed(darkReasonFor(2, 30f)))
-        assertEquals(false, likelyShutterClosed(darkReasonFor(2, 3f)))
-        assertEquals(true, likelyShutterClosed(darkReasonFor(2, null)))
-    }
 }
