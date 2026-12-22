@@ -59,12 +59,10 @@ internal object CaptureFlow {
                 throw CaptureException("indicator_unavailable", "the camera preview could not be shown, so $notCaptured")
             }
             val (payload, completion) = block(guard, preview)
-            val noticeId = "${guard.noticeId}-done"
-            NoticeActivity.dismissNotice(guard.noticeId)
-            postNotice(ctx, scope, completion.title, completion.body, completion.timeoutSec, noticeId)
-            if (callHold != null) awaitNoticeClosed(noticeId, completion.timeoutSec)
+            showCompletion(ctx, guard, completion, inCall = callHold != null)
             return DeviceResult.ok(payload)
         } catch (e: CaptureException) {
+            e.notice?.let { showCompletion(ctx, guard, it, inCall = callHold != null) }
             return DeviceResult.error(e.code, e.message ?: "")
         } finally {
             NoticeActivity.setCountdown(guard.noticeId, null)
@@ -74,6 +72,14 @@ internal object CaptureFlow {
             callHold?.close()
             busy.set(false)
         }
+    }
+
+    /** Replaces the capture notice with [completion]; in a call, waits until it has closed. */
+    private fun showCompletion(ctx: Context, guard: CaptureGuard, completion: Completion, inCall: Boolean) {
+        val noticeId = "${guard.noticeId}-done"
+        NoticeActivity.dismissNotice(guard.noticeId)
+        postNotice(ctx, guard.scope, completion.title, completion.body, completion.timeoutSec, noticeId)
+        if (inCall) awaitNoticeClosed(noticeId, completion.timeoutSec)
     }
 
     /** Shows the countdown on the capture notice, aborting as soon as the capture is not allowed. */

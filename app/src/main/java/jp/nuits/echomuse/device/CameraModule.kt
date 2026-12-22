@@ -12,10 +12,9 @@ import java.io.File
  * Still photos and short video clips on explicit request. Never silent: each capture waits for a
  * full-screen notice to be visible and focused, keeps that notice alive until capture ends, and
  * aborts if the user closes it or the pairing owner changes. It plays shutter/recording sounds and
- * saves results in MediaStore with a bounded retention count. A dark photo is classified with the
- * ambient light sensor as a dark room, a likely closed shutter, or unknown when no
- * ambient reading is available. Video is rejected when a preflight still shows a likely closed
- * shutter, and returns that still as a thumbnail because the clip itself remains on the device.
+ * saves results in MediaStore with a bounded retention count. Nothing is captured when the camera
+ * cannot see because the shutter is closed or the room is dark ([CameraObstruction]). A clip returns
+ * a preview still as a thumbnail because the clip itself remains on the device.
  *
  * This file holds the commands. [CaptureFlow] runs the notice, countdown and voice-call hold,
  * [PhotoCapture] and [ClipCapture] drive the camera, and [CaptureStorage] saves the results.
@@ -25,8 +24,8 @@ import java.io.File
  */
 object CameraModule : DeviceCommandModule {
     override val guide: String = """
-- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a live preview notice with a 3-second countdown and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. An almost black image includes dark_reason: shutter_closed when the ambient light sensor reports a lit room, dark_room when it is dark, or unknown without an ambient reading. likely_shutter_closed is true only for shutter_closed or unknown. Use dark_reason to tell the user whether the room is dark or the physical shutter may be closed.
-    - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a live preview notice with a 3-second countdown, a red REC indicator while recording, and start/stop sounds. A preflight frame rejects a likely closed shutter. Call it directly from an ongoing voice call, the same way as camera.snapshot: do not end or hand off the call first. The device keeps the call open while it records with its own microphone and returns the result to the same conversation. Saves MP4 under Movies/EchoMuse and returns thumbnail_jpeg_base64, a preview still taken just before recording, because video itself is not sent to the model. Audio clips are refused with busy during a video call (use a voice call or include_audio=false). Never records continuously or silently."""
+- Supports `camera.snapshot` to take one photo with the Echo Show camera only when the user explicitly asks (e.g. "is the light on in the room?"). The device shows a live preview notice with a 3-second countdown and plays a shutter sound. Returns a small JPEG (base64 by default), average brightness, and saves it under Pictures/EchoMuse unless save=false. Before taking the photo the device checks the camera image and the ambient light together. If the camera cannot see, no photo is taken and the error says why: shutter_closed, dark_room, or shutter_closed_or_dark_room when there is no light reading. Tell the user that no photo was taken and what to fix.
+    - Supports `camera.clip` to record one short video clip only when the user explicitly asks. Duration is 1-10 seconds (default 5); audio is included by default and can be disabled with include_audio=false. Shows a live preview notice with a 3-second countdown, a red REC indicator while recording, and start/stop sounds. The same check as camera.snapshot runs before recording, with the same errors; nothing is recorded then. Call it directly from an ongoing voice call, the same way as camera.snapshot: do not end or hand off the call first. The device keeps the call open while it records with its own microphone and returns the result to the same conversation. Saves MP4 under Movies/EchoMuse and returns thumbnail_jpeg_base64, a preview still taken just before recording, because video itself is not sent to the model. Audio clips are refused with busy during a video call (use a voice call or include_audio=false). Never records continuously or silently."""
 
     override fun specs(): Map<String, JSONObject> = linkedMapOf(
         "camera.snapshot" to spec("Take one photo with the Echo Show camera, only when the user explicitly asks. Returns a small JPEG (base64) and its average brightness. Saves the image under Pictures/EchoMuse by default.") {
@@ -61,19 +60,12 @@ object CameraModule : DeviceCommandModule {
             val jpeg = PhotoCapture.capture(ctx, guard, preview)
             guard.ensureActive()
             val payload = PhotoCapture.payload(ctx, guard, jpeg, includeImage, save)
-            payload to photoCompletion(payload.optString("dark_reason", ""), save)
+            payload to if (save) {
+                Completion("写真を保存しました", "写真をPictures/EchoMuseに保存しました", 3)
+            } else {
+                Completion("撮影しました", "写真は保存していません", 3)
+            }
         }
-    }
-
-    private fun photoCompletion(darkReason: String, saved: Boolean): Completion = when (darkReason) {
-        "shutter_closed" -> Completion(
-            "シャッターが閉じている可能性があります",
-            "室内は明るいのに画像が暗いです。シャッターを確認してください",
-            4,
-        )
-        "dark_room" -> Completion("部屋が暗いようです", "照明が消えている可能性があります。照明をつけて再試行してください", 4)
-        "unknown" -> Completion("画像が暗いです", "シャッターと照明を確認してください", 4)
-        else -> if (saved) Completion("写真を保存しました", "写真をPictures/EchoMuseに保存しました", 3) else Completion("撮影しました", "写真は保存していません", 3)
     }
 
     private fun clip(ctx: Context, params: JSONObject, scope: CommandScope): JSONObject {
